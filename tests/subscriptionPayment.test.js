@@ -6,14 +6,11 @@ import Promotion from '../src/models/Promotion.js';
 import Shop from '../src/models/Shop.js';
 import User from '../src/models/User.js';
 import mpesaProvider from '../src/domains/billing/infra/payments/mpesaProvider.js';
-import bankProvider from '../src/domains/billing/infra/payments/bankProvider.js';
 import { applySuccessfulPayment } from '../src/domains/billing/application/applySuccessfulPayment.js';
 import { activateFreeSubscription } from '../src/domains/billing/application/activateFreeSubscription.js';
 import { reconcilePayment } from '../src/domains/billing/application/reconcilePayment.js';
-import { paystackAmountMismatch } from '../src/domains/billing/domain/fraud.js';
 import {
   handleMpesaCallback,
-  handlePaystackWebhook,
 } from '../src/controllers/subscriptionController.js';
 
 // Importing these registers mongoose schemas but never touches a DB; every
@@ -283,23 +280,6 @@ test('reconcilePayment: successful M-Pesa query activates the subscription', asy
   assert.ok(payment.periodEnd, 'a successful reconcile must fully activate, not just flip status');
 });
 
-test('reconcilePayment: Paystack amount mismatch on reconcile fails the payment rather than crediting it', async () => {
-  mock.method(bankProvider, 'queryStatus', async () => ({ success: true, resultCode: 'success', amountKobo: 999900 }));
-  const payment = {
-    purpose: 'subscription',
-    provider: 'bank',
-    providerRef: 'ref-1',
-    amount: 500, // expects 50000 kobo, provider confirms 999900
-    save: async function () { this.saved = true; },
-  };
-
-  const { changed } = await reconcilePayment(payment);
-
-  assert.equal(changed, true);
-  assert.equal(payment.status, 'failed');
-  assert.match(payment.errorMessage, /Amount mismatch/);
-});
-
 test('reconcilePayment: a definitive failure code marks the payment failed and cleans up a reserved seat', async () => {
   mock.method(mpesaProvider, 'queryStatus', async () => ({ success: false, resultCode: '1', resultDesc: 'Insufficient funds' }));
   let deleted = false;
@@ -347,20 +327,6 @@ test('reconcilePayment: a provider query error is swallowed — leaves the payme
   await assert.doesNotReject(reconcilePayment(payment));
 });
 
-// ── paystackAmountMismatch ───────────────────────────────────────────────────
-
-test('paystackAmountMismatch: null amount (M-Pesa path, no kobo figure) is not a mismatch', () => {
-  assert.equal(paystackAmountMismatch({ amount: 500 }, null), null);
-});
-
-test('paystackAmountMismatch: exact match in kobo passes', () => {
-  assert.equal(paystackAmountMismatch({ amount: 500 }, 50000), null);
-});
-
-test('paystackAmountMismatch: a browser-tampered lower amount is caught', () => {
-  const reason = paystackAmountMismatch({ amount: 500 }, 100);
-  assert.match(reason, /Amount mismatch/);
-});
 
 // ── handleMpesaCallback ──────────────────────────────────────────────────────
 
@@ -405,95 +371,4 @@ test('handleMpesaCallback: a failure result cleans up a reserved seat instead of
 
   assert.equal(res.statusCode, 200);
   assert.ok(deleted);
-});
-
-// ── handlePaystackWebhook ────────────────────────────────────────────────────
-
-test('handlePaystackWebhook: an invalid signature is rejected with 401 and never reaches the DB', async () => {
-  mock.method(bankProvider, 'getConfig', async () => ({ secretKey: 'sk_test_123', publicKey: 'pk_test_123' }));
-  const findOneAndUpdate = mock.method(SubscriptionPayment, 'findOneAndUpdate', async () => { throw new Error('must not be reached'); });
-
-  const req = {
-    headers: { 'x-paystack-signature': 'bogus' },
-    rawBody: Buffer.from(JSON.stringify({ event: 'charge.success', data: {} })),
-    body: { event: 'charge.success', data: {} },
-  };
-  const res = makeRes();
-  await handlePaystackWebhook(req, res);
-
-  assert.equal(res.statusCode, 401);
-  assert.equal(findOneAndUpdate.mock.callCount(), 0);
-});
-
-test('handlePaystackWebhook: a non-charge.success event is accepted and ignored', async () => {
-  mock.method(bankProvider, 'getConfig', async () => ({ secretKey: 'sk_test_123', publicKey: 'pk_test_123' }));
-  mock.method(bankProvider, 'parseCallback', () => ({ providerRef: 'ref-1', success: false }));
-  const findOneAndUpdate = mock.method(SubscriptionPayment, 'findOneAndUpdate', async () => { throw new Error('must not be reached'); });
-
-  const crypto = await import('node:crypto');
-  const rawBody = Buffer.from(JSON.stringify({ event: 'transfer.success', data: {} }));
-  const signature = crypto.createHmac('sha512', 'sk_test_123').update(rawBody).digest('hex');
-
-  const req = { headers: { 'x-paystack-signature': signature }, rawBody, body: { event: 'transfer.success', data: {} } };
-  const res = makeRes();
-  await handlePaystackWebhook(req, res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(findOneAndUpdate.mock.callCount(), 0);
-});
-
-test('handlePaystackWebhook: charge.success with a correctly-signed body and matching amount activates the subscription', async () => {
-  mock.method(bankProvider, 'getConfig', async () => ({ secretKey: 'sk_test_123', publicKey: 'pk_test_123' }));
-  mock.method(bankProvider, 'parseCallback', (body) => ({
-    providerRef: body.data.reference,
-    success: true,
-    resultCode: body.data.status,
-    resultDesc: body.data.gateway_response,
-    receipt: body.data.reference,
-    amountKobo: body.data.amount,
-    currency: body.data.currency,
-  }));
-  const payment = { _id: 'pay-3', shop: 'shop-1', purpose: 'subscription', periodEnd: new Date(), amount: 500, save: async () => {} };
-  mock.method(SubscriptionPayment, 'findOneAndUpdate', async () => payment);
-
-  const crypto = await import('node:crypto');
-  const bodyObj = { event: 'charge.success', data: { reference: 'DKN-1', status: 'success', amount: 50000, currency: 'KES', gateway_response: 'Successful' } };
-  const rawBody = Buffer.from(JSON.stringify(bodyObj));
-  const signature = crypto.createHmac('sha512', 'sk_test_123').update(rawBody).digest('hex');
-
-  const req = { headers: { 'x-paystack-signature': signature }, rawBody, body: bodyObj };
-  const res = makeRes();
-  await handlePaystackWebhook(req, res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.received, true);
-});
-
-test('handlePaystackWebhook: charge.success with a tampered (mismatched) amount fails the payment, never activates', async () => {
-  mock.method(bankProvider, 'getConfig', async () => ({ secretKey: 'sk_test_123', publicKey: 'pk_test_123' }));
-  mock.method(bankProvider, 'parseCallback', (body) => ({
-    providerRef: body.data.reference,
-    success: true,
-    resultCode: body.data.status,
-    resultDesc: body.data.gateway_response,
-    receipt: body.data.reference,
-    amountKobo: body.data.amount,
-    currency: body.data.currency,
-  }));
-  const payment = { _id: 'pay-4', shop: 'shop-1', purpose: 'subscription', amount: 5000, save: async function () { this.saved = true; } };
-  mock.method(SubscriptionPayment, 'findOneAndUpdate', async () => payment);
-
-  const crypto = await import('node:crypto');
-  // Server expected 500000 kobo (KES 5000); browser told Paystack to charge only 100 kobo.
-  const bodyObj = { event: 'charge.success', data: { reference: 'DKN-2', status: 'success', amount: 100, currency: 'KES' } };
-  const rawBody = Buffer.from(JSON.stringify(bodyObj));
-  const signature = crypto.createHmac('sha512', 'sk_test_123').update(rawBody).digest('hex');
-
-  const req = { headers: { 'x-paystack-signature': signature }, rawBody, body: bodyObj };
-  const res = makeRes();
-  await handlePaystackWebhook(req, res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(payment.status, 'failed');
-  assert.match(payment.errorMessage, /Amount mismatch/);
 });

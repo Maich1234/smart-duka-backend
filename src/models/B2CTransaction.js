@@ -11,6 +11,7 @@ const b2cTransactionSchema = new mongoose.Schema({
   conversationId: { type: String, required: true, unique: true },
   originatorConversationId: { type: String, index: true },
   reference: { type: String, required: true, index: true },
+  attemptId: { type: String },
   phoneNumber: { type: String, required: true },
   amount: { type: Number, required: true },
   status: {

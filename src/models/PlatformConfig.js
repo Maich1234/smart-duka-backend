@@ -4,6 +4,13 @@ import mongoose from 'mongoose';
 // Subscription payments are collected with these Daraja credentials, never a
 // shop's own PaymentConfig. Will be managed from the super-admin page;
 // seeded once via scripts/seedPlatformConfig.mjs.
+const platformPaystackSchema = new mongoose.Schema({
+  enabled: { type: Boolean, default: false },
+  publicKey: String,
+  secretKey: String,
+  configuredAt: Date,
+}, { _id: false });
+
 const platformMpesaSchema = new mongoose.Schema({
   enabled: { type: Boolean, default: false },
   environment: { type: String, enum: ['sandbox', 'production'], default: 'sandbox' },
@@ -22,17 +29,6 @@ const platformMpesaSchema = new mongoose.Schema({
   // AES-encrypted at rest like every other secret in this schema.
   initiatorName: { type: String, trim: true },
   securityCredential: { type: String },
-  configuredAt: { type: Date },
-}, { _id: false });
-
-// DuQana's own Paystack account — card/bank subscription payments, same
-// "never a shop's own account" rule as platformMpesaSchema. publicKey isn't
-// sensitive (it's handed to the web client to open the payment popup) and is
-// stored plain; secretKey uses the same encrypted-blob scheme as M-Pesa's.
-const platformPaystackSchema = new mongoose.Schema({
-  enabled: { type: Boolean, default: false },
-  publicKey: { type: String, trim: true },
-  secretKey: { type: String },
   configuredAt: { type: Date },
 }, { _id: false });
 

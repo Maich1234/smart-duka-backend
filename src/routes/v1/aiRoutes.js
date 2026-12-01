@@ -5,6 +5,7 @@ import {
   postChatMessage,
   listConversations,
   getConversation,
+  reportChatMessage,
   archiveConversation,
 } from '../../controllers/aiChatController.js';
 import { protect, ownerOnly } from '../../middlewares/auth.js';
@@ -42,6 +43,7 @@ const chatLimiter = rateLimit({
 router.post('/chat', requireActiveSubscription, requireFeature('ai_insights'), requireAiEnabled, chatLimiter, idempotency, validate(postChatMessageSchema), enforceChatLimits, postChatMessage);
 router.get('/chat/conversations', requireActiveSubscription, listConversations);
 router.get('/chat/conversations/:id', requireActiveSubscription, getConversation);
+router.put('/chat/conversations/:id/messages/:messageId/report', reportChatMessage);
 // Not subscription-gated — a lapsed owner can still archive their own data.
 router.delete('/chat/conversations/:id', archiveConversation);
 

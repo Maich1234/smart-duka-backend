@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import User from '../../models/User.js';
+import { gmailMailbox, ownerEmailConflict } from '../../utils/emailIdentity.js';
 import Shop from '../../models/Shop.js';
 import AgentReferralCode from '../../models/AgentReferralCode.js';
 import AgentReferralRedemption from '../../models/AgentReferralRedemption.js';
@@ -53,14 +54,14 @@ export const register = async (req, res) => {
     });
   }
 
-  const existingUser = await User.findOne({ email });
-  if (existingUser) {
-    return res.status(400).json({
-      success: false,
-      message: 'Email already registered',
-      fieldErrors: [{ field: 'email', message: 'Email already registered' }],
-    });
-  }
+  const duplicateEmail = () => res.status(400).json({
+    success: false,
+    message: 'An account already uses this inbox. Sign in with the address you registered.',
+    fieldErrors: [{ field: 'email', message: 'An account already uses this inbox. Sign in with the address you registered.' }],
+  });
+  const mailbox = gmailMailbox(email);
+  const existingUser = await User.exists(ownerEmailConflict(email));
+  if (existingUser) return duplicateEmail();
 
   // Resolved before the transaction, so a code that doesn't match anything
   // can be rejected before we touch the database. A typo is far likelier
@@ -90,6 +91,7 @@ export const register = async (req, res) => {
       _id: userId,
       name,
       email,
+      ...(mailbox && { ownerGmailMailbox: mailbox }),
       password,
       role: 'owner',
       shop: shopId,
@@ -115,6 +117,9 @@ export const register = async (req, res) => {
     await session.commitTransaction();
   } catch (error) {
     await session.abortTransaction();
+    if (error.code === 11000 && (error.keyPattern?.email || error.keyPattern?.ownerGmailMailbox)) {
+      return duplicateEmail();
+    }
     throw error;
   } finally {
     session.endSession();

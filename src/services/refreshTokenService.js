@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import DevicePushToken from '../models/DevicePushToken.js';
 import RefreshToken from '../models/RefreshToken.js';
 
 // 30-day sliding window: every rotation issues a fresh 30-day token, so an
@@ -104,6 +105,9 @@ export const revokeRefreshToken = async (raw, reason = 'manual_logout') => {
       { $set: { revokedAt: new Date(), revokedReason: reason } },
       { session: transaction },
     );
+    if (doc.sessionId) {
+      await DevicePushToken.deleteMany({ user: doc.user, sessionId: doc.sessionId }, { session: transaction });
+    }
   });
 };
 

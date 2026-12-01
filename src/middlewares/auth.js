@@ -23,6 +23,7 @@ export const protect = async (req, res, next) => {
         return res.status(401).json({ success: false, message: 'Session expired. Please sign in again.' });
       }
       req.user = user;
+      if (!decoded.impersonation) req.authSessionId = decoded.sessionId;
       if (decoded.impersonation) {
         const endingSession = req.method === 'POST' && req.baseUrl === '/api/v1/auth' && req.path === '/impersonation/end';
         if (!endingSession && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {

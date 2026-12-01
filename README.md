@@ -22,6 +22,22 @@ A production-ready REST API for the DuQana Point‑of‑Sale system. Built with 
 - HTTP request logging with Morgan (`dev` format in development, `combined` in production).
 - Rate‑limited public endpoints for unauthenticated receipt verification/rating.
 
+## Subscription checkout and SMS
+
+- In the DuQana admin app, enable M-Pesa in Platform Config and save the Daraja environment, shortcode, consumer key, consumer secret and STK passkey. Both backends need the same DuQana database and encryption key.
+- Set `SUBSCRIPTION_MPESA_CALLBACK_URL` to `https://<api-host>/api/v1/subscriptions/mpesa/callback` and configure `MPESA_CALLBACK_SECRET`. Provide the base URL without the secret. Set `PUBLIC_WEB_URL` if the owner web app uses another domain.
+- For card and Airtel Money, enable Paystack in Platform Config and register the signed webhook at `https://<api-host>/api/v1/subscriptions/paystack/webhook` in Paystack. Card uses the card-only hosted checkout. Airtel Money uses the Kenya Airtel charge channel. M-Pesa continues through Daraja.
+- In admin plan settings, set `yearlyDiscountPercent` or set `yearlyPrice` to override the annual base price for a flat plan. Any monthly platform charge still applies for all 12 months. Owners can select Yearly and pay from the web subscription page.
+- In Bonga, create a token with the `messages` scope and request an alphanumeric sender ID. Set `BONGA_API_TOKEN` and `BONGA_SENDER_ID` on the API. Use the approved, active sender ID's UUID for `BONGA_SENDER_ID`.
+- Before launch, confirm a test yearly checkout activates the subscription after the Daraja callback, and verify an SMS code on a real handset.
+
+### Payment security rollout
+
+- Deploy the core API before the admin API so new payout reservations and result correlation are available when the admin starts sending attempt IDs. Pause new automated commission payouts during the rollout. Reconcile any existing uncertain or pending payouts against Daraja before retrying.
+- Redact M-Pesa callback paths in hosting, proxy and monitoring logs as well as in the application. Rotate `MPESA_CALLBACK_SECRET` after inventorying outstanding callbacks. Never retry a payout merely because an acknowledgement or queue result was delayed.
+- For shared M-Pesa prompt limits across serverless instances, configure `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. Without Redis, throttling is per instance.
+- In the admin API, use `GET /admin/payments?review=true` to see subscription payments flagged for amount mismatches, historical provider refunds, or disputes. Review them against the provider before making financial or subscription adjustments.
+
 ## Tech Stack
 
 - Node.js (20+)
@@ -87,18 +103,16 @@ The server will run on `http://localhost:5000` by default.
 | SMTP_SECURE | Use TLS/SSL? Defaults to `true` when `SMTP_PORT` is `465`, `false` otherwise, if unset | `false` |
 | SMTP_USER | SMTP username | `your-email@gmail.com` |
 | SMTP_PASS | SMTP password or app password | `xxxx xxxx xxxx xxxx` |
-| SMTP_FROM | Sender address. Must contain a real address, and in a `.env` needs outer single quotes or the display name swallows the value — see note below | `'"DuQana" <noreply@dukana.com>'` |
+| SMTP_FROM | Sender address. Must contain a real address, and in a `.env` needs outer single quotes or the display name swallows the value — see note below | `'"DuQana" <noreply@duqana.co.ke>'` |
 | RECEIPT_TOKEN_SECRET | HMAC/JWT signing secret for receipt QR-verification tokens | `a-long-random-string` |
 | CRON_SECRET | Shared secret Vercel Cron sends as `Authorization: Bearer <CRON_SECRET>` to the `/cron/*` endpoints | `another-long-random-string` |
-| PUBLIC_WEB_URL | Base URL of the deployed dashboard app (smart-duka-web, not the marketing site); used to build the QR code link on receipts | `https://app.duqana.co.ke` |
+| PUBLIC_WEB_URL | Public origin for dashboard routes; used to build the QR code link on receipts | `https://duqana.co.ke` |
 | FIREBASE_PROJECT_ID | Firebase project ID (Admin SDK service account) | `smart-duka-64d5c` |
 | FIREBASE_CLIENT_EMAIL | Firebase Admin SDK service account email | `firebase-adminsdk-xxxxx@smart-duka-64d5c.iam.gserviceaccount.com` |
 | FIREBASE_PRIVATE_KEY | Firebase Admin SDK service account private key (keep the `\n` escape sequences, wrap in quotes) | `"-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"` |
-| MPESA_CALLBACK_URL | Public HTTPS URL Safaricom POSTs STK Push results to (do **not** append anything — the server appends `MPESA_CALLBACK_SECRET` itself) | `https://api.dukana.co.ke/api/v1/mpesa/callback` |
-| MPESA_REVERSAL_RESULT_URL | (Optional) Public HTTPS URL for Transaction Reversal (refund) results; defaults to `MPESA_CALLBACK_URL` with `/callback` → `/reversal-result` | `https://api.dukana.co.ke/api/v1/mpesa/reversal-result` |
+| MPESA_CALLBACK_URL | Public HTTPS URL Safaricom POSTs STK Push results to (do **not** append anything — the server appends `MPESA_CALLBACK_SECRET` itself) | `https://api.duqana.co.ke/api/v1/mpesa/callback` |
+| MPESA_REVERSAL_RESULT_URL | (Optional) Public HTTPS URL for Transaction Reversal (refund) results; defaults to `MPESA_CALLBACK_URL` with `/callback` → `/reversal-result` | `https://api.duqana.co.ke/api/v1/mpesa/reversal-result` |
 | MPESA_CALLBACK_SECRET | Shared secret the server appends as the final path segment of every M-Pesa callback URL it hands Safaricom (STK, reversal, and the subscription/seat-payment callback) — Daraja has no callback-signing mechanism, so without this anyone who learns a transaction's reference could POST a forged success result | `a-long-random-string` |
-
-> **Paystack, like M-Pesa, is configured from the super-admin Platform Config page — not env vars.** Secret/public key and the enabled toggle live on `PlatformConfig.paystack` (encrypted at rest the same way M-Pesa's Daraja credentials are). Separately, the webhook URL itself is set once in the **Paystack dashboard** (Settings → API Keys & Webhooks), pointing at `https://api.dukana.co.ke/api/v1/subscriptions/paystack/webhook` — there's no per-request `callbackUrl` param like M-Pesa's STK push. Without it, payments still work via the owner-facing recheck button and the daily reconciliation cron, just without the instant confirmation.
 
 > `RECEIPT_TOKEN_SECRET`/`CRON_SECRET`/`FIREBASE_*` are optional for local development — the server still boots and every other feature works without them. Receipt QR codes won't verify and push notifications are silently skipped (with a console warning) until they're set.
 
@@ -954,7 +968,7 @@ MIT
 
 ## Support
 
-For issues, please create a ticket on the GitHub repository or contact support@dukana.com.
+For issues, please create a ticket on the GitHub repository or contact support@duqana.co.ke.
 # smart-duka
 
   

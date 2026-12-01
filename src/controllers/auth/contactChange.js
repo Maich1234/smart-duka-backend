@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import ContactChange from '../../models/ContactChange.js';
 import User from '../../models/User.js';
+import { gmailMailbox, ownerEmailConflict } from '../../utils/emailIdentity.js';
 import { logAudit } from '../../services/auditLogService.js';
 import { sendSMS } from '../../services/bongaSmsService.js';
 import { revokeAllSessions } from '../../services/refreshTokenService.js';
@@ -87,12 +88,24 @@ export async function confirmContactChange(req, res) {
       const updates = field === 'email'
         ? { email: challenge.destination, isEmailVerified: true }
         : { phone: challenge.destination };
-      await User.updateOne({ _id: user._id }, { $set: updates }, { session, runValidators: true });
+      const changes = { $set: updates };
+      if (field === 'email' && user.role === 'owner') {
+        const conflict = await User.exists({ _id: { $ne: user._id }, ...ownerEmailConflict(challenge.destination) }).session(session);
+        if (conflict) {
+          const error = new Error('Email already in use');
+          error.code = 'EMAIL_CONFLICT';
+          throw error;
+        }
+        const mailbox = gmailMailbox(challenge.destination);
+        if (mailbox) changes.$set.ownerGmailMailbox = mailbox;
+        else changes.$unset = { ownerGmailMailbox: 1 };
+      }
+      await User.updateOne({ _id: user._id }, changes, { session, runValidators: true });
       await revokeAllSessions(user._id, 'contact_change', session);
       previousUser = user;
     });
   } catch (err) {
-    if (err.code !== 11000) throw err;
+    if (err.code !== 11000 && err.code !== 'EMAIL_CONFLICT') throw err;
     return res.status(409).json({ success: false, message: 'This email cannot be used.' });
   }
   if (!previousUser) return invalid();

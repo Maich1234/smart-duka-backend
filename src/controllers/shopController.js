@@ -7,11 +7,13 @@ import { resolvePaymentMethods } from '../constants/salePaymentMethods.js';
 import { resolveCreditSettings } from '../constants/credit.js';
 import { generateShopReferralCode, generateStaffReferralCode } from '../utils/referralCode.js';
 import { PUBLIC_WEB_URL } from '../utils/publicWebUrl.js';
+import { AI_CONSENT_VERSION, hasAiEnabled } from '../middlewares/requireAiEnabled.js';
 import { logAudit } from '../services/auditLogService.js';
 
 /** The shape every shop-config response hands back. */
 const shopConfigPayload = (shop) => ({
   ...shop.toObject(),
+  aiEnabled: hasAiEnabled(shop),
   // Shops predating owner-defined till buttons have no list stored; hand back
   // the defaults so the client renders Cash + M-PESA instead of nothing.
   paymentMethods: resolvePaymentMethods(shop),
@@ -27,7 +29,7 @@ export const getShopConfig = async (req, res) => {
 };
 
 export const updateShopConfig = async (req, res) => {
-  const { name, address, phone, email, taxRate, country, currency, receiptThankYouNote, logoUrl, motto, shiftManagementEnabled, showStaffCommission, purchasingEnabled, purchaseCostAllocationMethod, aiEnabled, barcodeScanningEnabled, quotationTemplate, paymentMethods, creditSettings } = req.body;
+  const { name, address, phone, email, taxRate, country, currency, receiptThankYouNote, logoUrl, motto, shiftManagementEnabled, showStaffCommission, purchasingEnabled, purchaseCostAllocationMethod, barcodeScanningEnabled, quotationTemplate, paymentMethods, creditSettings } = req.body;
   const shop = await Shop.findById(req.user.shop._id);
   if (!shop) return res.status(404).json({ success: false, message: 'Shop not found' });
 
@@ -45,7 +47,6 @@ export const updateShopConfig = async (req, res) => {
   if (showStaffCommission !== undefined) shop.showStaffCommission = showStaffCommission;
   if (purchasingEnabled !== undefined) shop.purchasingEnabled = purchasingEnabled;
   if (purchaseCostAllocationMethod !== undefined) shop.purchaseCostAllocationMethod = purchaseCostAllocationMethod;
-  if (aiEnabled !== undefined) shop.aiEnabled = aiEnabled;
   if (barcodeScanningEnabled !== undefined) shop.barcodeScanningEnabled = barcodeScanningEnabled;
   if (quotationTemplate !== undefined) shop.quotationTemplate = quotationTemplate;
   // Sent whole, stored whole — array position is the till's button order.
@@ -78,6 +79,22 @@ export const updateShopConfig = async (req, res) => {
   }
 
   res.json({ success: true, data: shopConfigPayload(shop) });
+};
+
+export const updateAiConsent = async (req, res) => {
+  const { aiEnabled, aiConsentVersion } = req.body;
+  if (aiEnabled && aiConsentVersion !== AI_CONSENT_VERSION) {
+    return res.status(400).json({ success: false, message: 'Review and accept the current AI data disclosure first.' });
+  }
+  const shop = await Shop.findByIdAndUpdate(
+    req.user.shop._id,
+    aiEnabled
+      ? { $set: { aiEnabled: true, aiConsentVersion, aiConsentAt: new Date() } }
+      : { $set: { aiEnabled: false }, $unset: { aiConsentVersion: 1, aiConsentAt: 1 } },
+    { new: true },
+  );
+  if (!shop) return res.status(404).json({ success: false, message: 'Shop not found' });
+  return res.json({ success: true, data: shopConfigPayload(shop) });
 };
 
 const webUrl = () => PUBLIC_WEB_URL;
@@ -198,7 +215,14 @@ export const uploadShopLogo = async (req, res) => {
 
   const result = await new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
-      { folder: 'shop-logos', public_id: `shop_${shop._id}`, overwrite: true },
+      {
+        resource_type: 'image',
+        folder: 'shop-logos',
+        public_id: `shop_${shop._id}`,
+        overwrite: true,
+        allowed_formats: ['png', 'jpg', 'jpeg', 'webp'],
+        transformation: [{ width: 384, height: 384, crop: 'limit' }],
+      },
       (error, result) => (error ? reject(error) : resolve(result))
     );
     stream.end(req.file.buffer);

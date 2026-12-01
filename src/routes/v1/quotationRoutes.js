@@ -21,7 +21,7 @@ const router = express.Router();
 router.use(protect);
 router.use(staffOrOwner);
 
-router.post('/', validate(createQuotationSchema), createQuotation);
+router.post('/', requirePaidShop, validate(createQuotationSchema), createQuotation);
 router.get('/', getQuotations);
 router.get('/:id', getQuotationById);
 router.get('/:id/pdf', getQuotationPdf);
@@ -29,9 +29,9 @@ router.get('/:id/pdf', getQuotationPdf);
 // — no financial effect of its own, but it still spends the platform's mail
 // quota, so it's gated the same as convert even though it moves no money.
 router.post('/:id/send-email', requirePaidShop, sendQuotationEmail);
-router.patch('/:id', validate(updateQuotationSchema), updateQuotation);
-router.patch('/:id/decline', declineQuotation);
-router.delete('/:id', deleteQuotation);
+router.patch('/:id', requirePaidShop, validate(updateQuotationSchema), updateQuotation);
+router.patch('/:id/decline', requirePaidShop, declineQuotation);
+router.delete('/:id', requirePaidShop, deleteQuotation);
 // Unlike the rest of this router, convert moves stock/money (via
 // createSaleTransaction, same as the till) — the one quotation route
 // requirePaidShop needs to gate, same as saleRoutes.js's POST /.

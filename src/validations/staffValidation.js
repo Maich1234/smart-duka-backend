@@ -46,8 +46,3 @@ export const resetPasswordSchema = Joi.object({
 export const updateStaffPermissionsSchema = Joi.object({
   permissions: Joi.array().items(Joi.string().valid(...PERMISSION_VALUES)).required(),
 }).unknown(false);
-// POST /staff/:id/deletion-request/decline — the reason is optional but is
-// relayed verbatim to the staff member, so it stays short.
-export const declineStaffDeletionRequestSchema = Joi.object({
-  reason: Joi.string().max(300).allow('').optional(),
-}).unknown(false);

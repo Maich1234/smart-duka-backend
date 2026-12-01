@@ -95,7 +95,8 @@ const creditTransactionSchema = new mongoose.Schema({
 
   // ── Audit ─────────────────────────────────────────────────────────────
   // Who did this. Required: an unattributed financial record is not a record.
-  staff: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  // Unset when the staff account closes. The credit ledger remains editable.
+  staff: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   staffName: { type: String, trim: true },
   // The work session, when the shop runs shifts — mirrors Sale.shift so a
   // repayment taken in cash reconciles against the drawer it went into.

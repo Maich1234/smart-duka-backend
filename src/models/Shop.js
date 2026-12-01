@@ -155,46 +155,9 @@ const shopSchema = new mongoose.Schema({
     type: Boolean,
     default: true,
   },
-  // Owner-controlled feature flag: when on, staff must start a shift before
-  // recording sales, shift-close reports are pushed to the owner, and the
-  // end-of-day cron compiles a daily business summary for this shop.
-  shiftManagementEnabled: {
-    type: Boolean,
-    default: false,
-  },
-  // Owner-controlled feature flag: when on, staff can see a live commission
-  // preview while making a sale and view their own earned-commission totals.
-  // When off, both surfaces stay hidden and product responses omit any
-  // commission data for staff.
-  showStaffCommission: {
-    type: Boolean,
-    default: false,
-  },
-  // Owner-controlled feature flag: when off, the Purchasing module is
-  // completely hidden from navigation for every staff member (and the owner).
-  purchasingEnabled: {
-    type: Boolean,
-    default: false,
-  },
-  // How additional purchase costs (transport, packaging, ...) are spread
-  // across a purchase's line items when updating each product's average
-  // cost. A shop-wide default (not chosen per purchase) so recording a
-  // purchase stays fast — each Purchase snapshots whichever method was
-  // active when it was created. 'none' = costs are tracked for reporting but
-  // never blended into product cost.
-  purchaseCostAllocationMethod: {
-    type: String,
-    enum: ['quantity', 'value', 'none'],
-    default: 'none',
-  },
-  // Owner-controlled feature flag: when on, Gemini-powered features (Daily
-  // Insight, Business Consultant chat, and future procurement intelligence)
-  // are available; when off, no business data is sent to Gemini. Independent
-  // of subscription tier — a subscriber can still opt out of AI processing.
-  aiEnabled: {
-    type: Boolean,
-    default: true,
-  },
+  aiEnabled: { type: Boolean, default: false },
+  aiConsentVersion: Number,
+  aiConsentAt: Date,
   // Owner-controlled kill switch for the till's camera barcode scanner.
   // Defaults on (unlike the other flags above) — scanning has to work with
   // zero setup, so this only exists for an owner who wants to turn it off.

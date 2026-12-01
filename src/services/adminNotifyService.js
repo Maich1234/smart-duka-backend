@@ -17,7 +17,7 @@ const REQUEST_TIMEOUT_MS = 10_000;
  * whether it's safe to mark the result as reconciled, or whether to leave it
  * for the backstop cron to pick up.
  */
-export async function notifyCommissionPayoutResult({ reference, status, mpesaReceiptNumber, resultDesc }) {
+export async function notifyCommissionPayoutResult({ reference, attemptId, conversationId, status, mpesaReceiptNumber, resultDesc }) {
   const baseUrl = process.env.DUKANA_ADMIN_INTERNAL_API_URL;
   const secret = process.env.INTERNAL_API_SECRET;
   if (!baseUrl || !secret) {
@@ -29,7 +29,7 @@ export async function notifyCommissionPayoutResult({ reference, status, mpesaRec
     const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/internal/commission-payouts/result`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${secret}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ reference, status, mpesaReceiptNumber, resultDesc }),
+      body: JSON.stringify({ reference, attemptId, conversationId, status, mpesaReceiptNumber, resultDesc }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!res.ok) {

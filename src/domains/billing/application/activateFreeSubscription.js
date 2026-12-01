@@ -14,7 +14,7 @@ import { logAudit } from '../../../services/auditLogService.js';
  * subscription payment already is in this codebase: the unique
  * (shop, idempotencyKey) index on SubscriptionPayment rejects a second
  * insert for the same attempt (recovered by the caller exactly like the
- * mpesa/paystack path). applySuccessfulPayment re-reads the payment marker
+ * M-Pesa path). applySuccessfulPayment re-reads the payment marker
  * and commits activation plus promotion redemption in one transaction. If
  * the promotion claim loses the race (cap reached or expired), that
  * transaction rolls back and this function marks the just-created

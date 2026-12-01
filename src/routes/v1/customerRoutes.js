@@ -1,3 +1,4 @@
+import { requirePaidShop } from '../../middlewares/requirePaidShop.js';
 import express from 'express';
 import {
   getCustomers,
@@ -25,9 +26,9 @@ router.get('/', staffOrOwner, validate(customerQuerySchema, 'query'), getCustome
 router.get('/:id', staffOrOwner, getCustomerById);
 // idempotency: adding a customer at the counter can be retried on a flaky
 // connection, and two records for one person would split their debt in half.
-router.post('/', staffOrOwner, idempotency, validate(createCustomerSchema), createCustomer);
-router.put('/:id', staffOrOwner, idempotency, validate(updateCustomerSchema), updateCustomer);
+router.post('/', requirePaidShop, staffOrOwner, idempotency, validate(createCustomerSchema), createCustomer);
+router.put('/:id', requirePaidShop, staffOrOwner, idempotency, validate(updateCustomerSchema), updateCustomer);
 // Soft-delete. Refused while the customer still owes money.
-router.delete('/:id', staffOrOwner, archiveCustomer);
+router.delete('/:id', requirePaidShop, staffOrOwner, archiveCustomer);
 
 export default router;

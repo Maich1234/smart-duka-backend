@@ -1,12 +1,18 @@
 import { test, mock, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import mongoose from 'mongoose';
+import DevicePushToken from '../src/models/DevicePushToken.js';
+import CreditTransaction from '../src/models/CreditTransaction.js';
+import Shop from '../src/models/Shop.js';
+import Subscription from '../src/models/Subscription.js';
+import RefreshToken from '../src/models/RefreshToken.js';
 import User from '../src/models/User.js';
 import {
   deleteAccount,
+  purgeScheduledDeletions,
   cancelAccountDeletion,
   previewAccountDeletion,
   approveStaffDeletionRequest,
-  declineStaffDeletionRequest,
   autoApproveStaleDeletionRequests,
   DELETION_GRACE_DAYS,
   DELETION_APPROVAL_WINDOW_DAYS,
@@ -293,41 +299,6 @@ test('approveStaffDeletionRequest: a staff member in another shop is not found',
   });
 });
 
-test('declineStaffDeletionRequest: clears the request and leaves the account untouched', async () => {
-  const staff = makeUser({
-    _id: 'staff-1',
-    role: 'staff',
-    name: 'Amina',
-    deletionRequestedAt: new Date(),
-  });
-  mock.method(User, 'findOne', async () => staff);
-
-  const res = makeRes();
-  await declineStaffDeletionRequest(ownerActorReq({ id: 'staff-1' }, { reason: 'Finish the stock take first' }), res);
-
-  assert.equal(res.statusCode, 200);
-  assert.equal(staff.deletionRequestedAt, null);
-  assert.equal(staff.deletionScheduledAt, null);
-});
-
-test('declineStaffDeletionRequest: cannot un-approve a closure that is already scheduled', async () => {
-  const scheduled = new Date(Date.now() + 10 * DAY_MS);
-  const staff = makeUser({
-    _id: 'staff-1',
-    role: 'staff',
-    name: 'Amina',
-    deletionRequestedAt: new Date(),
-    deletionScheduledAt: scheduled,
-  });
-  mock.method(User, 'findOne', async () => staff);
-
-  const res = makeRes();
-  await declineStaffDeletionRequest(ownerActorReq({ id: 'staff-1' }), res);
-
-  assert.equal(res.statusCode, 400);
-  assert.equal(staff.deletionScheduledAt, scheduled);
-});
-
 test('autoApproveStaleDeletionRequests: an unanswered request is not a permanent veto', async () => {
   const stale = makeUser({
     _id: 'staff-1',
@@ -335,18 +306,26 @@ test('autoApproveStaleDeletionRequests: an unanswered request is not a permanent
     deletionRequestedAt: new Date(Date.now() - (DELETION_APPROVAL_WINDOW_DAYS + 1) * DAY_MS),
   });
   const find = mock.method(User, 'find', async () => [stale]);
+  const update = mock.method(User, 'updateOne', async () => ({ modifiedCount: 1 }));
 
   const result = await autoApproveStaleDeletionRequests();
 
   assert.equal(result.autoApproved, 1);
-  assert.ok(stale.deletionScheduledAt, 'silence approves');
-  const days = Math.round((stale.deletionScheduledAt - Date.now()) / DAY_MS);
-  assert.equal(days, DELETION_GRACE_DAYS, 'the cooling-off window starts at approval, not at request');
-
-  // Only unanswered staff requests qualify — a decline clears deletionRequestedAt.
+  const [filter, change] = update.mock.calls[0].arguments;
+  assert.equal(filter.deletionRequestedAt, stale.deletionRequestedAt);
+  assert.equal(filter.deletionScheduledAt, null);
+  const days = Math.round((change.$set.deletionScheduledAt - Date.now()) / DAY_MS);
+  assert.equal(days, DELETION_GRACE_DAYS);
   const query = find.mock.calls[0].arguments[0];
   assert.equal(query.role, 'staff');
   assert.equal(query.deletionScheduledAt, null);
+});
+
+test('autoApproveStaleDeletionRequests: skips a request cancelled before scheduling', async () => {
+  const stale = makeUser({ _id: 'staff-1', role: 'staff', deletionRequestedAt: new Date(0) });
+  mock.method(User, 'find', async () => [stale]);
+  mock.method(User, 'updateOne', async () => ({ modifiedCount: 0 }));
+  assert.deepEqual(await autoApproveStaleDeletionRequests(), { autoApproved: 0 });
 });
 
 test('autoApproveStaleDeletionRequests: leaves a request still inside the window alone', async () => {
@@ -450,4 +429,33 @@ test('the credit a closure books validates against the real Subscription schema'
   const booked = subscription.seatAdjustments[0];
   assert.equal(booked.reason, 'staff_account_closed');
   assert.ok(booked.proratedAmount <= 0, 'vacating a seat is a credit, never a charge');
+});
+
+test('staff purge detaches credit attribution within the billing transaction', async () => {
+  const staff = makeUser({
+    _id: 'staff-1',
+    role: 'staff',
+    deletionScheduledAt: new Date(0),
+    deleteOne: async () => {},
+    $session: () => {},
+  });
+  const session = { withTransaction: async (run) => run(), endSession: async () => {} };
+  mock.method(mongoose, 'startSession', async () => session);
+  mock.method(User, 'find', async () => [staff]);
+  mock.method(User, 'findOne', () => ({ session: async () => staff }));
+  mock.method(User, 'countDocuments', () => ({ session: async () => 1 }));
+  mock.method(Shop, 'updateOne', async () => ({ matchedCount: 1 }));
+  mock.method(Subscription, 'findOne', () => ({ session: () => ({ populate: async () => null }) }));
+  mock.method(RefreshToken.db, 'transaction', async () => {});
+  mock.method(DevicePushToken, 'deleteMany', async () => ({ deletedCount: 1 }));
+  const detach = mock.method(CreditTransaction, 'updateMany', async () => ({ modifiedCount: 2 }));
+
+  const result = await purgeScheduledDeletions();
+
+  assert.equal(result.staffPurged, 1);
+  assert.deepEqual(detach.mock.calls[0].arguments, [
+    { shop: 'shop-1', staff: 'staff-1' },
+    { $unset: { staff: 1, staffName: 1 } },
+    { session },
+  ]);
 });

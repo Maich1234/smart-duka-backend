@@ -1,8 +1,7 @@
 import { getMessaging } from 'firebase-admin/messaging';
 import { getFirebaseAdmin, isFirebaseConfigured } from '../config/firebaseAdmin.js';
-import User from '../models/User.js';
+import DevicePushToken from '../models/DevicePushToken.js';
 import Notification from '../models/Notification.js';
-import Shop from '../models/Shop.js';
 
 /** Fills {{name}}/{{shopName}}/etc from a per-recipient vars object. No-op when the string has no placeholders. */
 const interpolate = (str, vars = {}) =>
@@ -14,45 +13,15 @@ const shopNameOf = (user) => (typeof user.shop === 'object' ? user.shop?.name : 
 const shopLocationOf = (user) => (typeof user.shop === 'object' ? user.shop?.county : undefined) ?? '';
 const personalizationVars = (user) => ({ name: user.name, shopName: shopNameOf(user), location: shopLocationOf(user) });
 
-/**
- * The shop's logo becomes the notification's large icon/image (Android shows
- * it inline; iOS needs a Notification Service Extension to render it, so it's
- * a no-op there until one exists). The small status-bar glyph is unrelated —
- * Android always masks that one down to a monochrome silhouette from the
- * static app icon, so a shop logo can never appear there.
- *
- * `'logoUrl' in user.shop` distinguishes a populated Shop doc from a bare
- * ObjectId ref (which has no such property) without an extra query in the
- * common case where the caller already populated `shop`.
- */
-const resolveShopLogoUrl = async (user) => {
-  if (user.shop && typeof user.shop === 'object' && 'logoUrl' in user.shop) {
-    return user.shop.logoUrl || undefined;
-  }
-  const id = shopIdOf(user);
-  if (!id) return undefined;
-  const shop = await Shop.findById(id).select('logoUrl').lean();
-  return shop?.logoUrl || undefined;
-};
-
-/** Batched variant of resolveShopLogoUrl for sendPushToUsers — one query for every shop that isn't already populated. */
-const resolveShopLogoUrls = async (users) => {
-  const byShopId = new Map();
-  for (const user of users) {
-    if (user.shop && typeof user.shop === 'object' && 'logoUrl' in user.shop) continue;
-    const id = shopIdOf(user);
-    if (id) byShopId.set(String(id), null);
-  }
-  if (byShopId.size > 0) {
-    const shops = await Shop.find({ _id: { $in: [...byShopId.keys()] } }).select('logoUrl').lean();
-    for (const shop of shops) byShopId.set(String(shop._id), shop.logoUrl || undefined);
-  }
-  return (user) => {
-    if (user.shop && typeof user.shop === 'object' && 'logoUrl' in user.shop) return user.shop.logoUrl || undefined;
-    const id = shopIdOf(user);
-    return id ? byShopId.get(String(id)) ?? undefined : undefined;
-  };
-};
+export const buildSystemPush = (userId, data) => ({
+  notification: { title: 'Duqana', body: 'Open Duqana to view your notifications.' },
+  data: {
+    recipientId: String(userId),
+    ...(data?.type === 'force_logout' && data.deviceId
+      ? { type: 'force_logout', deviceId: String(data.deviceId) }
+      : {}),
+  },
+});
 
 /**
  * Persists the in-app inbox record for a push, independent of whether the
@@ -60,15 +29,28 @@ const resolveShopLogoUrls = async (users) => {
  * screen useful even when a device never had push permission granted.
  * Never throws: a logging failure must not block the push.
  */
-const persistNotification = async (user, { title, body, data }) =>
-  Notification.create({
-    user: user._id,
-    shop: shopIdOf(user),
-    title,
-    body,
-    data,
-    type: data?.type ?? 'general',
-  }).catch((err) => console.error('[push] failed to persist notification', err.message));
+const persistNotification = async (user, { title, body, data, dedupeKey }) => {
+  try {
+    if (dedupeKey) {
+      const existing = await Notification.exists({ user: user._id, dedupeKey });
+      if (existing) return false;
+    }
+    await Notification.create({
+      user: user._id,
+      shop: shopIdOf(user),
+      title,
+      body,
+      data,
+      dedupeKey,
+      type: data?.type ?? 'general',
+    });
+    return true;
+  } catch (err) {
+    if (dedupeKey && err?.code === 11000) return false;
+    console.error('[push] failed to persist notification', err.message);
+    return true;
+  }
+};
 
 const persistNotifications = async (records) =>
   Notification.insertMany(records, { ordered: false }).catch((err) =>
@@ -81,27 +63,27 @@ const persistNotifications = async (records) =>
  * inbox. Automatically prunes tokens Firebase reports as
  * invalid/unregistered so the list doesn't grow stale.
  */
-export const sendPushToUser = async (user, { title, body, data } = {}) => {
+export const sendPushToUser = async (user, { title, body, data, dedupeKey } = {}) => {
   const vars = personalizationVars(user);
   const finalTitle = interpolate(title, vars);
   const finalBody = interpolate(body, vars);
 
-  await persistNotification(user, { title: finalTitle, body: finalBody, data });
+  const isNew = await persistNotification(user, { title: finalTitle, body: finalBody, data, dedupeKey });
+  if (!isNew) return { sent: 0, failed: 0, deduplicated: true };
 
   if (!isFirebaseConfigured()) {
     console.warn('Firebase Admin not configured — skipping push notification');
     return { sent: 0, failed: 0 };
   }
 
-  const tokens = user.fcmTokens || [];
+  const registrations = await DevicePushToken.find({ user: user._id }).select('_id').lean();
+  const tokens = registrations.map(({ _id }) => _id);
   if (tokens.length === 0) return { sent: 0, failed: 0 };
 
-  const imageUrl = await resolveShopLogoUrl(user);
   const app = getFirebaseAdmin();
   const response = await getMessaging(app).sendEachForMulticast({
     tokens,
-    notification: { title: finalTitle, body: finalBody, ...(imageUrl && { imageUrl }) },
-    data: data ? Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)])) : undefined,
+    ...buildSystemPush(user._id, data),
   });
 
   const invalidTokens = [];
@@ -115,7 +97,7 @@ export const sendPushToUser = async (user, { title, body, data } = {}) => {
   });
 
   if (invalidTokens.length > 0) {
-    await User.updateOne({ _id: user._id }, { $pull: { fcmTokens: { $in: invalidTokens } } });
+    await DevicePushToken.deleteMany({ user: user._id, _id: { $in: invalidTokens } });
   }
 
   return { sent: response.successCount, failed: response.failureCount };
@@ -123,18 +105,9 @@ export const sendPushToUser = async (user, { title, body, data } = {}) => {
 
 const MULTICAST_CHUNK_SIZE = 500; // Firebase's per-call message limit for sendEach
 
-/**
- * Bulk variant of sendPushToUser for campaign-style sends to many users
- * (possibly across many shops) at once. Unlike sendEachForMulticast, this
- * builds one Message per token so title/body can be personalized per
- * recipient via {{name}}/{{shopName}} — needed since a single admin
- * campaign can fan out to users with different names/shops. Still records
- * every recipient's (personalized) inbox entry and prunes invalid tokens.
- */
+/** Records personalized inbox entries and sends generic device previews. */
 export const sendPushToUsers = async (users, { title, body, data } = {}) => {
-  const payloadData = data ? Object.fromEntries(Object.entries(data).map(([k, v]) => [k, String(v)])) : undefined;
-
-  // Interpolate once per user; reused for both the inbox record and the push.
+  // Interpolation is applied only to authenticated inbox content.
   const rendered = users.map((user) => {
     const vars = personalizationVars(user);
     return { user, title: interpolate(title, vars), body: interpolate(body, vars) };
@@ -156,15 +129,12 @@ export const sendPushToUsers = async (users, { title, body, data } = {}) => {
     return { targeted: users.length, sent: 0, failed: 0 };
   }
 
-  const logoUrlOf = await resolveShopLogoUrls(users);
+  const registrations = await DevicePushToken.find({ user: { $in: users.map((user) => user._id) } }).select('_id user').lean();
   const messages = [];
   const tokenOwners = [];
-  for (const { user, title: t, body: b } of rendered) {
-    const imageUrl = logoUrlOf(user);
-    for (const token of user.fcmTokens || []) {
-      messages.push({ token, notification: { title: t, body: b, ...(imageUrl && { imageUrl }) }, data: payloadData });
-      tokenOwners.push({ token, userId: user._id });
-    }
+  for (const { _id: token, user: userId } of registrations) {
+    messages.push({ token, ...buildSystemPush(userId, data) });
+    tokenOwners.push({ token, userId });
   }
   if (messages.length === 0) return { targeted: users.length, sent: 0, failed: 0 };
 
@@ -194,7 +164,7 @@ export const sendPushToUsers = async (users, { title, body, data } = {}) => {
 
   await Promise.all(
     Array.from(invalidByUser.entries()).map(([userId, tokens]) =>
-      User.updateOne({ _id: userId }, { $pull: { fcmTokens: { $in: tokens } } })
+      DevicePushToken.deleteMany({ user: userId, _id: { $in: tokens } })
     )
   );
 

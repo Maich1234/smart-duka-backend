@@ -1,4 +1,4 @@
-const FALLBACK = 'https://app.duqana.co.ke';
+const FALLBACK = 'https://duqana.co.ke';
 
 const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]']);
 
@@ -12,8 +12,7 @@ const isLocalUrl = (value) => {
 };
 
 /**
- * Where the DuQana dashboard app (smart-duka-web) is deployed — a separate
- * host from the marketing site (smart-duka-marketing, duqana.co.ke). QR
+ * Public origin for the DuQana dashboard routes. QR
  * codes, receipt links, the subscription page, and referral share links are
  * all app routes, built from this — so if PUBLIC_WEB_URL is ever left unset,
  * blank, or pointing at a developer's local backend (easy to do by copying a

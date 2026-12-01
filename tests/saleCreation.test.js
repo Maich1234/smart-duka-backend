@@ -5,6 +5,7 @@ import Product from '../src/models/Product.js';
 import Sale from '../src/models/Sale.js';
 import Customer from '../src/models/Customer.js';
 import CreditTransaction from '../src/models/CreditTransaction.js';
+import MpesaReceiptClaim from '../src/models/MpesaReceiptClaim.js';
 import MpesaTransaction from '../src/models/MpesaTransaction.js';
 import { createSale } from '../src/controllers/saleController.js';
 
@@ -17,13 +18,13 @@ function makeRes() {
   return { statusCode: 200, body: undefined, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
 }
 
-function makeReq({ items, paymentMethod = 'cash', customerId, mpesaTransactionId, headers = {} } = {}) {
+function makeReq({ items, paymentMethod = 'cash', customerId, mpesaTransactionId, mpesaReceiptNumber, headers = {} } = {}) {
   return {
     user: {
       _id: 'user1', name: 'Amina', role: 'staff', permissions: ['record_sale', 'make_credit_sale'], commissionEligible: false,
-      shop: { _id: 'shop1', currency: 'KES', paymentMethods: undefined, creditSettings: { enabled: true, defaultCreditLimit: 3000, defaultCollectionPeriodDays: 7, productPolicy: 'ALL_PRODUCTS', overduePolicy: 'BLOCK' } },
+      shop: { _id: 'shop1', currency: 'KES', paymentMethods: [{ key: 'cash', enabled: true }, { key: 'mpesa', enabled: true }, { key: 'credit', enabled: true }], creditSettings: { enabled: true, defaultCreditLimit: 3000, defaultCollectionPeriodDays: 7, productPolicy: 'ALL_PRODUCTS', overduePolicy: 'BLOCK' } },
     },
-    body: { items, paymentMethod, customerId, mpesaTransactionId },
+    body: { items, paymentMethod, customerId, mpesaTransactionId, mpesaReceiptNumber },
     headers,
   };
 }
@@ -59,7 +60,7 @@ test('cash sale: creates a Sale with the resolved total', async () => {
   const res = makeRes();
   await createSale(req, res);
 
-  assert.equal(res.statusCode, 201);
+  assert.equal(res.statusCode, 201, res.body?.message);
   assert.equal(created.totalAmount, 500);
   assert.equal(created.paymentMethod, 'cash');
 });
@@ -85,7 +86,7 @@ test('credit sale: books a debt via bookDebt and returns the account summary', a
   const res = makeRes();
   await createSale(req, res);
 
-  assert.equal(res.statusCode, 201);
+  assert.equal(res.statusCode, 201, res.body?.message);
   assert.ok(res.body.data.credit, 'response must carry the credit summary the till confirmation sheet displays');
 });
 
@@ -98,6 +99,50 @@ test('rejects a second sale linking an already-claimed M-Pesa transaction', asyn
 
   assert.equal(res.statusCode, 400);
   assert.match(res.body.message, /already been linked/);
+});
+
+function stubManualMpesaSale({ existing = null, duplicateClaim = false } = {}) {
+  mock.method(Product, 'find', () => ({ session: async () => [PRODUCT] }));
+  mock.method(MpesaTransaction, 'findOne', async () => null);
+  const lookup = mock.method(Sale, 'exists', () => ({ collation: () => ({ session: async () => existing }) }));
+  const create = mock.method(Sale, 'create', async ([doc]) =>
+    [{ ...doc, _id: 'sale1', toObject: () => ({ ...doc, _id: 'sale1' }) }]);
+  const claim = mock.method(MpesaReceiptClaim, 'create', async () => {
+    if (duplicateClaim) throw Object.assign(new Error('Duplicate'), { code: 11000 });
+  });
+  return { create, lookup, claim };
+}
+
+const manualSaleRequest = () => makeReq({
+  items: [{ productId: String(PRODUCT._id), quantity: 1 }],
+  paymentMethod: 'mpesa',
+  mpesaReceiptNumber: ' abc12345 ',
+});
+
+test('unmatched M-Pesa receipt is normalized, claimed, and marked unverified', async () => {
+  const { create, lookup, claim } = stubManualMpesaSale();
+  const res = makeRes();
+  await createSale(manualSaleRequest(), res);
+  assert.equal(res.statusCode, 201, res.body?.message);
+  assert.equal(create.mock.calls[0].arguments[0][0].mpesaVerificationStatus, 'unverified');
+  assert.equal(lookup.mock.calls[0].arguments[0].mpesaReceiptNumber, 'ABC12345');
+  assert.equal(claim.mock.calls[0].arguments[0][0]._id, 'shop1:ABC12345');
+});
+
+test('rejects an existing legacy receipt and a racing duplicate claim', async () => {
+  const { claim } = stubManualMpesaSale({ existing: { _id: 'legacy' } });
+  const legacy = makeRes();
+  await createSale(manualSaleRequest(), legacy);
+  assert.equal(legacy.statusCode, 409);
+  assert.equal(claim.mock.callCount(), 0);
+
+  mock.restoreAll();
+  stubSession();
+  stubManualMpesaSale({ duplicateClaim: true });
+  const concurrent = makeRes();
+  await createSale(manualSaleRequest(), concurrent);
+  assert.equal(concurrent.statusCode, 409);
+  assert.equal(concurrent.body.code, 'MPESA_RECEIPT_ALREADY_RECORDED');
 });
 
 test('rejects an item referencing a product outside this shop', async () => {

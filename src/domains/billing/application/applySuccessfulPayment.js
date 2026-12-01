@@ -1,3 +1,4 @@
+import { isPaystackProvider } from '../infra/payments/paystackProviders.js';
 import mongoose from 'mongoose';
 import Shop from '../../../models/Shop.js';
 import SubscriptionPayment from '../../../models/SubscriptionPayment.js';
@@ -65,7 +66,7 @@ export async function applySuccessfulPayment(payment) {
         return;
       }
       if (current.status !== 'success') throw new Error('Only a confirmed successful payment can activate a subscription.');
-      if (current.provider === 'bank' && !current.providerConfirmedAt) {
+      if (isPaystackProvider(current.provider) && !current.providerConfirmedAt) {
         throw new Error('Bank payment requires a verified amount and currency before activation.');
       }
       const subscription = await Subscription.findOne({ _id: current.subscription, shop: current.shop }).session(session);

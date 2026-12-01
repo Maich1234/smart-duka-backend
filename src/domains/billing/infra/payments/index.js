@@ -1,6 +1,5 @@
 import mpesaProvider from './mpesaProvider.js';
-import cardProvider from './cardProvider.js';
-import bankProvider from './bankProvider.js';
+import { cardProvider, airtelProvider, legacyBankProvider } from './paystackProviders.js';
 
 // Payment provider registry. Every provider implements:
 //   key, label, available,
@@ -10,8 +9,9 @@ import bankProvider from './bankProvider.js';
 // Adding a processor = writing one module and registering it here.
 const providers = {
   [mpesaProvider.key]: mpesaProvider,
-  [cardProvider.key]: cardProvider,
-  [bankProvider.key]: bankProvider,
+  card: cardProvider,
+  airtel: airtelProvider,
+  bank: legacyBankProvider,
 };
 
 export function getPaymentProvider(name) {
@@ -26,5 +26,5 @@ export function getPaymentProvider(name) {
 
 /** For "choose how to pay" UIs — every provider with its availability. */
 export function listPaymentProviders() {
-  return Object.values(providers).map(({ key, label, available }) => ({ key, label, available }));
+  return Object.values(providers).filter(({ available }) => available).map(({ key, label, available }) => ({ key, label, available }));
 }
