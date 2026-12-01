@@ -17,7 +17,6 @@ import {
   handlePaystackWebhook,
   recheckPayment,
   reconcileByMessage,
-  resendRenewalLink,
 } from '../../controllers/subscriptionController.js';
 import {
   activateTrialSchema,
@@ -33,8 +32,7 @@ const router = express.Router();
 // a secret path segment authenticates the provider (see verifyMpesaCallbackToken)
 // since Daraja has no callback-signing mechanism.
 router.post('/mpesa/callback/:token/:paymentId?', verifyMpesaCallbackToken, handleMpesaCallback);
-// Paystack posts charge results here — public, no JWT auth; verified via
-// x-paystack-signature instead.
+
 router.post('/paystack/webhook', handlePaystackWebhook);
 
 // Pricing catalog — any signed-in user (the activation screen shows it).
@@ -54,6 +52,8 @@ router.post('/pay', protect, ownerOnly, validate(initiatePaymentSchema), initiat
 router.get('/pay/:paymentId', protect, ownerOnly, getPaymentStatus);
 router.post('/pay/:paymentId/recheck', protect, ownerOnly, recheckPayment);
 router.post('/reconcile', protect, ownerOnly, validate(reconcileByMessageSchema), reconcileByMessage);
-router.post('/resend-link', protect, ownerOnly, resendRenewalLink);
+router.post('/resend-link', protect, ownerOnly, (_req, res) =>
+  res.status(410).json({ success: false, message: 'This action is no longer available.' }),
+);
 
 export default router;

@@ -1,4 +1,7 @@
+import { requirePaidShop } from '../../middlewares/requirePaidShop.js';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
+import { createRateLimitStore } from '../../utils/rateLimitStore.js';
 import { protect, staffOrOwner, ownerOnly } from '../../middlewares/auth.js';
 import validate from '../../middlewares/validate.js';
 import { verifyMpesaCallbackToken } from '../../middlewares/verifyMpesaCallback.js';
@@ -21,8 +24,9 @@ import { initiateSTKPushSchema, verifyReceiptSchema, transactionQuerySchema } fr
 const router = express.Router();
 
 // Safaricom sends the callback here — must be publicly accessible (no JWT
-// auth), but the final path segment is a shared secret (see
+// auth), but the route includes a shared secret (see
 // verifyMpesaCallbackToken) since Daraja has no callback-signing mechanism.
+router.post('/callback/:token/:transactionId', verifyMpesaCallbackToken, handleCallback);
 router.post('/callback/:token', verifyMpesaCallbackToken, handleCallback);
 
 // Transaction Reversal (refund) result + queue-timeout callbacks — same secret gate.
@@ -32,11 +36,27 @@ router.post('/reversal-result-timeout/:token/:saleId/:attemptId', verifyMpesaCal
 router.post('/reversal-result-timeout/:token', verifyMpesaCallbackToken, handleReversalTimeout);
 
 // B2C payout (e.g. agent commissions) result + queue-timeout callbacks — same secret gate.
-router.post('/b2c-result/:token', verifyMpesaCallbackToken, handleB2CResult);
-router.post('/b2c-result-timeout/:token', verifyMpesaCallbackToken, handleB2CTimeout);
+router.post('/b2c-result/:token/:attemptId?', verifyMpesaCallbackToken, handleB2CResult);
+router.post('/b2c-result-timeout/:token/:attemptId?', verifyMpesaCallbackToken, handleB2CTimeout);
 
-// Staff can initiate STK Push during checkout
-router.post('/initiate', protect, staffOrOwner, validate(initiateSTKPushSchema), initiatePayment);
+const checkoutLimit = (prefix, limit, keyGenerator) => rateLimit({
+  windowMs: 60_000,
+  limit,
+  keyGenerator,
+  store: createRateLimitStore(prefix),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many payment prompts. Please wait before sending another.' },
+});
+
+const perCashier = checkoutLimit('mpesa-prompt-cashier', 20, req => String(req.user._id));
+const perShop = checkoutLimit('mpesa-prompt-shop', 60, req => String(req.user.shop._id ?? req.user.shop));
+router.post('/initiate', protect, staffOrOwner, (req, res, next) => {
+  if (req.user.role !== 'owner' && !req.user.permissions?.includes('record_sale')) {
+    return res.status(403).json({ success: false, message: 'Recording sales permission is required to send a payment prompt.' });
+  }
+  next();
+}, requirePaidShop, perCashier, perShop, validate(initiateSTKPushSchema), initiatePayment);
 
 // Poll transaction status (staff can poll their own, owners can poll any)
 router.get('/status/:transactionId', protect, staffOrOwner, getTransactionStatus);

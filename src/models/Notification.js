@@ -13,11 +13,13 @@ const notificationSchema = new mongoose.Schema({
   // 'campaign') — kept as its own field so listing/filtering doesn't need to
   // reach into the Map.
   type: { type: String, default: 'general' },
+  dedupeKey: { type: String, default: undefined },
   read: { type: Boolean, default: false },
   readAt: { type: Date, default: null },
 }, { timestamps: true });
 
 notificationSchema.index({ user: 1, createdAt: -1 });
 notificationSchema.index({ user: 1, read: 1 });
+notificationSchema.index({ user: 1, dedupeKey: 1 }, { unique: true, sparse: true });
 
 export default mongoose.model('Notification', notificationSchema);

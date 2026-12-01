@@ -30,7 +30,8 @@ export const initiatePaymentSchema = Joi.object({
   billingCycle: billingCycle.default('monthly'),
   planSlug: planSlug.optional(),
   promoCode: promoCode.optional(),
-  provider: Joi.string().valid('mpesa', 'card', 'bank').default('mpesa'),
+  expectedAmount: Joi.number().min(0).optional(),
+  provider: Joi.string().valid('mpesa', 'card', 'airtel').default('mpesa'),
 }).unknown(false);
 
 export const previewQuerySchema = Joi.object({
@@ -42,6 +43,7 @@ export const previewQuerySchema = Joi.object({
 
 export const validatePromoSchema = Joi.object({
   code: promoCode.required(),
+  billingCycle: billingCycle.default('monthly'),
 }).unknown(false);
 
 export const reconcileByMessageSchema = Joi.object({

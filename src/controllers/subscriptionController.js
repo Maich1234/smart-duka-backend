@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto';
 import SubscriptionPlan from '../models/SubscriptionPlan.js';
 import Subscription from '../models/Subscription.js';
 import SubscriptionPayment from '../models/SubscriptionPayment.js';
-import Promotion from '../models/Promotion.js';
 import PlatformConfig from '../models/PlatformConfig.js';
 import { YEARLY_OFFER, LAUNCH_OFFER } from '../constants/subscriptionDefaults.js';
 import {
@@ -13,6 +12,7 @@ import {
   quarterlyTotalForPlan,
   yearlyTotalForPlan,
   computePrice,
+  resolvePromotion,
   deriveAccess,
   canTransact,
 } from '../services/subscriptionPricingService.js';
@@ -21,7 +21,8 @@ import {
   describeSeatAdjustments,
 } from '../services/seatBillingService.js';
 import { getPaymentProvider, listPaymentProviders } from '../domains/billing/infra/payments/index.js';
-import { verifyWebhookSignature } from '../domains/billing/infra/paystackService.js';
+import { getConfig as getPaystackConfig, verifyWebhookSignature } from '../domains/billing/infra/paystackService.js';
+import { isPaystackProvider } from '../domains/billing/infra/payments/paystackProviders.js';
 import { withMpesaCallbackSecret } from '../services/mpesaService.js';
 import { logAudit } from '../services/auditLogService.js';
 import { cleanupFailedSeatPayment } from '../domains/billing/application/seatCleanup.js';
@@ -30,13 +31,9 @@ import { recordPaymentOutcome } from '../domains/billing/application/recordPayme
 import { findUnfinishedCheckout, isCheckoutReleased, reserveSubscriptionCheckout, subscriptionCheckoutCutoff } from '../domains/billing/application/reserveSubscriptionCheckout.js';
 import { activateFreeSubscription } from '../domains/billing/application/activateFreeSubscription.js';
 import { reconcilePayment } from '../domains/billing/application/reconcilePayment.js';
-import { paystackAmountMismatch } from '../domains/billing/domain/fraud.js';
-import { SUBSCRIPTION_PAGE_URL, getSubscriptionCallbackUrl } from '../domains/billing/domain/urls.js';
+import { getSubscriptionCallbackUrl } from '../domains/billing/domain/urls.js';
 import { MPESA_RECEIPT_PATTERN, MPESA_AMOUNT_PATTERN } from '../utils/mpesaReceipt.js';
 import { KENYAN_PHONE_PATTERN } from '../validations/subscriptionValidation.js';
-import { sendPushToUser } from '../utils/push.js';
-import { sendEmail } from '../utils/email.js';
-import { renderSubscriptionEmail, SUBSCRIPTION_UNSUBSCRIBE_MAILTO } from '../utils/emailTemplates.js';
 
 const shopIdOf = (req) => req.user.shop._id ?? req.user.shop;
 
@@ -47,7 +44,7 @@ function paymentClientState(payment) {
     return { status: 'success', duplicateOf: payment.duplicateOf, errorMessage: 'An extra payment was received and flagged for review.' };
   }
   if (isCheckoutReleased(payment)) {
-    return { status: 'timeout', checkoutReleased: true, errorMessage: 'We could not confirm this payment. You can try again while we continue checking this attempt.' };
+    return { status: 'timeout', checkoutReleased: true, errorMessage: 'The payment provider has not confirmed this attempt. If you were charged, check its status before paying again.' };
   }
   if (payment.status === 'success' && payment.purpose !== 'seat_addition' && !payment.periodEnd) {
     return { status: 'pending', errorMessage: 'Payment confirmed. We are finishing your subscription activation.' };
@@ -63,9 +60,9 @@ function paymentStartData(payment) {
     currency: payment.currency,
     billingCycle: payment.billingCycle,
     receipt: payment.receipt ?? null,
-    publicKey: payment.checkoutPublicKey ?? null,
     providerRef: payment.providerRef ?? null,
     initiationState: payment.initiationState ?? null,
+    checkoutUrl: payment.status === 'pending' && !isCheckoutReleased(payment) ? payment.checkoutUrl ?? null : null,
     provider: payment.provider,
   };
 }
@@ -90,17 +87,6 @@ async function resolveTrialDays(shop, plan) {
 }
 
 /** Resolves a redeemable promotion by code, or throws a client-friendly error. */
-async function resolvePromotion(code) {
-  if (!code) return null;
-  const promotion = await Promotion.findOne({ code: code.toUpperCase() });
-  if (!promotion || !promotion.isRedeemable()) {
-    const err = new Error('This promo code is invalid or has expired.');
-    err.status = 400;
-    throw err;
-  }
-  return promotion;
-}
-
 /**
  * GET /subscriptions/plans — the entire pricing screen in one payload:
  * plans priced for this shop's head-count, the yearly offer, the earned
@@ -110,10 +96,11 @@ async function resolvePromotion(code) {
 export const getPlans = async (req, res) => {
   try {
     const shopId = shopIdOf(req);
-    const [plans, staffCount, subscription] = await Promise.all([
+    const [plans, staffCount, subscription, platform] = await Promise.all([
       getActivePlans(),
       getBillableUserCount(shopId),
       Subscription.findOne({ shop: shopId }).lean(),
+      PlatformConfig.findOne({ key: 'platform' }).lean(),
     ]);
 
     const recommended = pickPlanForStaffCount(plans, staffCount);
@@ -150,7 +137,12 @@ export const getPlans = async (req, res) => {
           headline: LAUNCH_OFFER.headline(trialDays),
           note: LAUNCH_OFFER.note,
         },
-        providers: listPaymentProviders(),
+        providers: listPaymentProviders().map((provider) => ({
+          ...provider,
+          available: provider.key !== 'mpesa' ? Boolean(platform?.paystack?.enabled && platform.paystack.secretKey && process.env.ENCRYPTION_KEY) : Boolean(platform?.mpesa?.enabled && platform.mpesa.shortcode && platform.mpesa.consumerKey
+            && platform.mpesa.consumerSecret && platform.mpesa.passkey && process.env.ENCRYPTION_KEY
+            && withMpesaCallbackSecret(getSubscriptionCallbackUrl())),
+        })),
         hasSubscription: !!subscription,
       },
     });
@@ -175,7 +167,8 @@ export const previewPricing = async (req, res) => {
     if (planSlug && !plan) {
       return res.status(404).json({ success: false, message: `Unknown plan: ${planSlug}` });
     }
-    const promotion = await resolvePromotion(promoCode);
+    const base = computePrice({ plans, plan, staffCount: Number(staffCount), billingCycle });
+    const promotion = await resolvePromotion({ code: promoCode, shopId, billingCycle, baseAmount: base.amountDue });
     // So the preview matches what initiatePayment will actually charge —
     // otherwise a shop with banked referral credit sees a higher price here
     // than what they're charged a moment later.
@@ -198,6 +191,7 @@ export const previewPricing = async (req, res) => {
         quarterlySavings: price.quarterlySavings,
         yearlySavings: price.yearlySavings,
         promoDiscount: price.promoDiscount,
+        promotion: promotion ? { title: promotion.title, automatic: promotion.automatic } : null,
         referralDiscount: price.referralDiscount,
         additionalCharge: price.additionalCharge,
         amountDue: price.amountDue,
@@ -214,7 +208,9 @@ export const previewPricing = async (req, res) => {
 /** POST /subscriptions/promo/validate — checks a promo code for the UI. */
 export const validatePromo = async (req, res) => {
   try {
-    const promotion = await resolvePromotion(req.body.code);
+    const promotion = await resolvePromotion({
+      code: req.body.code, shopId: shopIdOf(req), billingCycle: req.body.billingCycle,
+    });
     return res.json({
       success: true,
       data: {
@@ -250,7 +246,7 @@ export const getMySubscription = async (req, res) => {
     // shop's real cutoff — read from the persisted cache, it's what stands
     // between "lock takes effect once online" and "lock never takes effect
     // while offline". Same math as requirePaidShop so the two can't drift.
-    const { allowed: canSell } = canTransact(access, { subscription, platform, role: req.user.role });
+    const { allowed: canSell } = canTransact(access);
 
     let renewal = null;
     if (subscription) {
@@ -285,7 +281,7 @@ export const getMySubscription = async (req, res) => {
       success: true,
       data: {
         subscription,
-        access: { ...access, canTransact: canSell },
+        access: { ...access, state: !canSell && access.expiresAt ? 'locked' : access.state, canTransact: canSell },
         gracePeriodDays: platform.gracePeriodDays,
         renewal,
       },
@@ -293,105 +289,6 @@ export const getMySubscription = async (req, res) => {
   } catch (err) {
     console.error('[Subscriptions] getMySubscription error:', err);
     return res.status(500).json({ success: false, message: 'Failed to load subscription.' });
-  }
-};
-
-const RESEND_THROTTLE_MS = 60 * 1000;
-
-/**
- * POST /subscriptions/resend-link — owner-triggered version of the reminder
- * cron's push + email, for the paywall's "Resend payment link" button. The
- * mobile app has no purchase or checkout surface of its own (Play Store
- * policy — see SUBSCRIPTION_PAGE_URL), so this is the compliant way to
- * put the web checkout link back in front of an owner who can't find the
- * notification or email it originally went out on: the button here only
- * triggers a send through those same two channels, it never opens a URL
- * itself. Throttled against `lastReminderSentAt` so a double-tap can't spam
- * the owner's notification inbox.
- */
-export const resendRenewalLink = async (req, res) => {
-  try {
-    const shopId = shopIdOf(req);
-    const subscription = await Subscription.findOne({ shop: shopId }).populate('plan', 'name');
-    if (!subscription) {
-      return res.status(404).json({ success: false, message: 'This shop has no subscription yet.' });
-    }
-
-    if (subscription.lastReminderSentAt && Date.now() - subscription.lastReminderSentAt.getTime() < RESEND_THROTTLE_MS) {
-      return res.json({ success: true, message: 'Already sent — check your notifications or email.' });
-    }
-
-    const platform = await PlatformConfig.get();
-    const access = deriveAccess(subscription, platform.gracePeriodDays);
-    const what = access.state === 'trialing' ? 'free trial' : 'subscription';
-    const shopName = req.user.shop?.name;
-
-    const title = 'Your DuQana payment link';
-    const pushBody = 'Tap to renew your subscription and keep your shop running.';
-    const emailMessage =
-      access.state === 'grace'
-        ? `Your ${what} has ended. You have ${access.graceDaysLeft} day${access.graceDaysLeft === 1 ? '' : 's'} left before ${shopName || 'your shop'} pauses — renew below to keep selling without interruption.`
-        : access.state === 'locked'
-          ? `Your ${what} has ended and ${shopName || 'your shop'} is currently paused. Nothing has been deleted — renew below and you're back online immediately.`
-          : `Tap below to renew your DuQana ${what} and keep ${shopName || 'your shop'} running.`;
-
-    // Push and email are independent channels — a failure in one must not
-    // block or misreport the other (this used to silently swallow email
-    // failures and always tell the caller "Sent").
-    let pushSent = true;
-    try {
-      await sendPushToUser(req.user, {
-        title,
-        body: pushBody,
-        data: { type: 'subscription_reminder', kind: 'resend', actionUrl: SUBSCRIPTION_PAGE_URL },
-      });
-    } catch (err) {
-      pushSent = false;
-      console.error('[Subscriptions] resendRenewalLink push failed for', String(req.user._id), '-', err.message);
-    }
-
-    let emailSent = false;
-    if (req.user.email) {
-      const { html, text } = renderSubscriptionEmail({
-        preheader: emailMessage,
-        ownerName: req.user.name,
-        shopName,
-        heading: access.state === 'grace' || access.state === 'locked' ? `Renew to keep ${shopName || 'your shop'} running` : 'Your DuQana renewal link',
-        message: emailMessage,
-        detailRows: [
-          { label: 'Shop', value: shopName },
-          { label: 'Plan', value: subscription.plan?.name },
-        ],
-        ctaLabel: 'Renew now',
-        ctaUrl: SUBSCRIPTION_PAGE_URL,
-      });
-      try {
-        await sendEmail(req.user.email, title, html, text, {
-          'List-Unsubscribe': `<${SUBSCRIPTION_UNSUBSCRIBE_MAILTO}>`,
-        });
-        emailSent = true;
-      } catch (err) {
-        console.error('[Subscriptions] resendRenewalLink email failed for', req.user.email, '-', err.message);
-      }
-    }
-
-    if (!pushSent && !emailSent) {
-      return res.status(502).json({ success: false, message: 'Could not send the payment link right now — please try again shortly.' });
-    }
-
-    subscription.lastReminderSentAt = new Date();
-    await subscription.save();
-
-    const message = emailSent
-      ? 'Sent — check your notifications or email.'
-      : req.user.email
-        ? 'Sent to your notifications. The email is delayed — check back shortly, or look in your spam folder.'
-        : 'Sent — check your notifications.';
-
-    return res.json({ success: true, emailSent, message });
-  } catch (err) {
-    console.error('[Subscriptions] resendRenewalLink error:', err);
-    return res.status(500).json({ success: false, message: 'Failed to send the payment link.' });
   }
 };
 
@@ -527,13 +424,7 @@ export const cancelSubscription = async (req, res) => {
 export const initiatePayment = async (req, res) => {
   try {
     const shopId = shopIdOf(req);
-    const { phoneNumber, billingCycle, planSlug, promoCode, provider: providerKey } = req.body;
-    console.info('[Subscriptions] Checkout requested', {
-      provider: ['mpesa', 'bank', 'card'].includes(providerKey) ? providerKey : providerKey ? 'unknown' : 'default',
-      billingCycle: ['monthly', 'quarterly', 'yearly'].includes(billingCycle) ? billingCycle : null,
-      hasPhone: Boolean(phoneNumber),
-      hasPromoCode: Boolean(promoCode),
-    });
+    const { phoneNumber, billingCycle, planSlug, promoCode, provider: providerKey, expectedAmount } = req.body;
     const rawKey = req.headers['idempotency-key'] ?? req.headers['x-idempotency-key'];
     if (rawKey != null && (typeof rawKey !== 'string' || !rawKey.trim() || rawKey.length > 128)) {
       return res.status(400).json({ success: false, message: 'Payment request key must be between 1 and 128 characters.' });
@@ -546,7 +437,6 @@ export const initiatePayment = async (req, res) => {
     if (idempotencyKey) {
       const existing = await SubscriptionPayment.findOne({ shop: shopId, idempotencyKey });
       if (existing) {
-        console.info('[Subscriptions] Reusing existing checkout', { provider: existing.provider, status: existing.status });
         return res.json({
           success: true,
           idempotent: true,
@@ -578,7 +468,8 @@ export const initiatePayment = async (req, res) => {
 
     let promotion = null;
     try {
-      promotion = await resolvePromotion(promoCode);
+      const base = computePrice({ plans, plan, staffCount, billingCycle });
+      promotion = await resolvePromotion({ code: promoCode, shopId, billingCycle, baseAmount: base.amountDue });
     } catch (err) {
       return res.status(err.status ?? 400).json({ success: false, message: err.message });
     }
@@ -593,6 +484,9 @@ export const initiatePayment = async (req, res) => {
     // already consumed.
     const seatCharges = getAccruedSeatTotal(subscription);
     const amountDue = price.amountDue + seatCharges;
+    if (expectedAmount != null && Math.round(expectedAmount * 100) !== Math.round(amountDue * 100)) {
+      return res.status(400).json({ success: false, message: 'Your subscription price changed. Refresh pricing and review the new total before paying.' });
+    }
 
     // A shop that skipped the trial can still pay (or activate for free):
     // create its subscription shell now regardless of amountDue; the
@@ -624,6 +518,7 @@ export const initiatePayment = async (req, res) => {
           shopId, subscription, plan, billingCycle, staffCount, price, promotion,
           requestedBy: req.user._id, idempotencyKey, req,
           seatAdjustmentIds: subscription.seatAdjustments.map(a => a._id),
+        checkoutPeriodKey: subscription.currentPeriodEnd?.toISOString() ?? 'initial',
         });
         return res.status(created ? 201 : 200).json({
           success: true,
@@ -655,20 +550,20 @@ export const initiatePayment = async (req, res) => {
     }
 
     // Validate configuration before reserving an attempt; these reads do not
-    // contact a payment network. Bank checkout does not need an M-Pesa URL.
+    // contact a payment network.
     const provider = getPaymentProvider(providerKey);
     if (!provider.available) return res.status(400).json({ success: false, message: 'This payment method is not available yet.' });
-    let callbackUrl;
-    if (provider.key === 'mpesa') {
-      callbackUrl = withMpesaCallbackSecret(getSubscriptionCallbackUrl());
-      if (!callbackUrl) return res.status(503).json({ success: false, message: 'M-Pesa callbacks are not configured. Please contact support.' });
-      if (!KENYAN_PHONE_PATTERN.test(phoneNumber ?? '')) return res.status(400).json({ success: false, message: 'Phone number must be in +2547XXXXXXXX or +2541XXXXXXXX format' });
-      // Fail before dispatch/reservation for invalid server URL configuration.
-      callbackUrl = new URL(callbackUrl);
-    }
+    const viaMpesa = provider.key === 'mpesa';
+    const callback = viaMpesa ? withMpesaCallbackSecret(getSubscriptionCallbackUrl()) : null;
+    if (viaMpesa && !callback) return res.status(503).json({ success: false, message: 'M-Pesa callbacks are not configured. Please contact support.' });
+    if (provider.key !== 'card' && !KENYAN_PHONE_PATTERN.test(phoneNumber ?? '')) return res.status(400).json({ success: false, message: 'Enter a valid Kenyan phone number.' });
+    if (!viaMpesa && !req.user.email) return res.status(400).json({ success: false, message: 'Add an email to your account to use this payment method.' });
+    const callbackUrl = callback ? new URL(callback) : null;
+    const reservedRef = viaMpesa ? undefined : 'DKN-' + randomUUID();
     let config;
     try {
-      config = await provider.getConfig?.();
+      config = await provider.getConfig();
+      if (!viaMpesa && !config.enabled) throw new Error('Paystack checkout is disabled.');
     } catch (err) {
       console.error('[Subscriptions] provider configuration unavailable:', err.message);
       return res.status(503).json({ success: false, message: 'This payment method is temporarily unavailable. Please contact support.' });
@@ -676,7 +571,6 @@ export const initiatePayment = async (req, res) => {
 
     // Reserve the unique intent BEFORE touching the provider. The database
     // winner alone dispatches; concurrent callers replay this same attempt.
-    const reservedRef = provider.key === 'bank' ? `DKN-${randomUUID()}` : undefined;
     let payment;
     try {
       const reservation = await reserveSubscriptionCheckout({
@@ -687,13 +581,12 @@ export const initiatePayment = async (req, res) => {
         staffCount,
         amount: amountDue,
         seatAdjustmentIds: subscription.seatAdjustments.map(a => a._id),
+        checkoutPeriodKey: subscription.currentPeriodEnd?.toISOString() ?? 'initial',
         currency: price.currency,
         provider: provider.key,
         providerRef: reservedRef,
-        checkoutPublicKey: provider.key === 'bank' ? config.publicKey : undefined,
         phoneNumber,
         status: 'pending',
-        checkoutPeriodKey: subscription.currentPeriodEnd?.toISOString() ?? 'initial',
         initiationState: 'starting',
         promotion: promotion?._id ?? null,
         promoCode: promotion?.code ?? null,
@@ -721,32 +614,31 @@ export const initiatePayment = async (req, res) => {
       charge = await provider.charge({
         phoneNumber,
         amount: amountDue,
-        reference: reservedRef ?? 'DUKANA',
-        callbackUrl: callbackUrl?.toString(),
+        currency: price.currency,
         email: req.user.email,
+        reference: reservedRef,
+        config,
+        callbackUrl: callbackUrl?.toString(),
       });
       if (!charge?.providerRef) throw new Error('Provider did not return a payment reference.');
     } catch (err) {
-      if (err.notDispatched) {
-        const { payment: rejected } = await recordPaymentOutcome(payment._id, {
-          status: 'failed',
-          errorMessage: err.userMessage ?? err.message,
-        });
-        return res.status(200).json({ success: true, data: paymentStartData(rejected ?? payment) });
-      }
-      console.error('[Subscriptions] provider initiation uncertain:', err.message);
+      const notSent = err.stkNotSent === true;
+      console.error('[Subscriptions] payment initiation failed:', { notSent, error: err.message });
+      const errorMessage = notSent
+        ? 'The payment provider couldn’t start this payment. Try again or choose another method.'
+        : 'We could not confirm the payment request. Check this payment before starting another.';
       // A network error is not proof that the provider did nothing. Keep the
       // intent and return its ID; never automatically repeat the dispatch.
       try {
         await SubscriptionPayment.updateOne(
           { _id: payment._id, status: 'pending' },
-          { $set: { initiationState: 'uncertain', errorMessage: 'We could not confirm the payment request. Check this payment before starting another.' } },
+          { $set: notSent ? { status: 'failed', errorMessage } : { initiationState: 'uncertain', errorMessage } },
         );
         payment = await SubscriptionPayment.findById(payment._id) ?? payment;
       } catch (storageError) {
         console.error('[Subscriptions] could not refresh reserved payment:', storageError.message);
       }
-      return res.status(paymentClientState(payment).status === 'pending' ? 202 : 200).json({ success: true, data: paymentStartData(payment), message: 'Check this payment’s recorded status before starting another request.' });
+      return res.status(paymentClientState(payment).status === 'pending' ? 202 : 200).json({ success: true, data: paymentStartData(payment), message: payment.status === 'failed' ? errorMessage : 'Check this payment’s recorded status before starting another request.' });
     }
     // Do not save a stale pending status over an early successful callback.
     try {
@@ -755,8 +647,8 @@ export const initiatePayment = async (req, res) => {
         { $set: {
           providerRef: charge.providerRef,
           merchantRequestId: charge.merchantRequestId,
+          checkoutUrl: charge.checkoutUrl,
           phoneNumber: charge.phoneNumber ?? phoneNumber,
-          checkoutPublicKey: charge.publicKey,
           initiationState: 'submitted',
         } },
         { new: true },
@@ -787,15 +679,12 @@ export const initiatePayment = async (req, res) => {
       req,
     }).catch(() => {});
 
-    console.info('[Subscriptions] Checkout response', { provider: payment.provider, status: paymentClientState(payment).status, hasProviderReference: Boolean(payment.providerRef) });
     return res.status(201).json({
       success: true,
       data: { ...paymentStartData(payment), planSlug: plan.slug },
       message: paymentClientState(payment).status === 'success'
         ? 'Payment confirmed — your subscription is active.'
-        : provider.key === 'mpesa'
-          ? 'Payment request sent. Enter your M-PESA PIN on your phone to finish.'
-          : 'Payment started.',
+        : 'Payment started.',
     });
   } catch (err) {
     console.error('[Subscriptions] initiatePayment error:', err);
@@ -885,7 +774,9 @@ export const getPaymentStatus = async (req, res) => {
       data: {
         paymentId: payment._id,
         ...paymentClientState(payment),
+        checkoutUrl: payment.status === 'pending' && !isCheckoutReleased(payment) ? payment.checkoutUrl ?? null : null,
         provider: payment.provider,
+        checkoutUrl: payment.status === 'pending' && !isCheckoutReleased(payment) ? payment.checkoutUrl ?? null : null,
         amount: payment.amount,
         additionalCharge: payment.additionalCharge ?? 0,
         currency: payment.currency,
@@ -915,9 +806,6 @@ export const getPaymentStatus = async (req, res) => {
  * comfortably covers the single DB round trip this now takes before replying.
  */
 export const handleMpesaCallback = async (req, res) => {
-  if (!req.body?.Body?.stkCallback || typeof req.body.Body.stkCallback !== 'object') {
-    return res.status(400).json({ ResultCode: 1, ResultDesc: 'Invalid STK callback payload.' });
-  }
   try {
     const provider = getPaymentProvider('mpesa');
     const parsed = provider.parseCallback(req.body);
@@ -927,6 +815,8 @@ export const handleMpesaCallback = async (req, res) => {
       status = 'success';
     } else if (parsed.resultCode === '1032') {
       status = 'cancelled';
+    } else if (parsed.resultCode === '1037' || parsed.resultCode === '1001') {
+      status = 'timeout';
     } else {
       status = 'failed';
     }
@@ -952,6 +842,19 @@ export const handleMpesaCallback = async (req, res) => {
       console.info('[Subscriptions Callback] No matching payment', { hasPaymentId: Boolean(req.params.paymentId) });
       return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
     }
+    if (parsed.success) {
+      const wrongAmount = parsed.amount != null && Number(parsed.amount) !== Math.ceil(candidate.amount);
+      if (wrongAmount && candidate.providerRef === parsed.providerRef) {
+        await SubscriptionPayment.updateOne(
+          { _id: candidate._id, provider: 'mpesa', providerRef: parsed.providerRef, status: { $ne: 'success' } },
+          { $set: { mpesaConfirmationMismatch: true }, $addToSet: { paymentReviewEvents: 'mpesa.amount_mismatch' } },
+        );
+      }
+      if (wrongAmount || parsed.amount == null || typeof parsed.receipt !== 'string' || !parsed.receipt.trim()) {
+        console.error('[Subscriptions Callback] Payment amount or receipt requires reconciliation:', String(candidate._id));
+        return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
+      }
+    }
     const { payment, changed } = await recordPaymentOutcome(candidate._id, {
       status,
       providerRef: parsed.providerRef,
@@ -959,7 +862,7 @@ export const handleMpesaCallback = async (req, res) => {
       resultCode: parsed.resultCode,
       errorMessage: parsed.success ? null : parsed.resultDesc,
       receipt: parsed.receipt,
-      ...(parsed.success && { transactionDate: new Date() }),
+      ...(parsed.success && { transactionDate: new Date(), mpesaConfirmationMismatch: false }),
       callbackPayload: req.body,
       callbackReceivedAt: new Date(),
     });
@@ -989,83 +892,25 @@ export const handleMpesaCallback = async (req, res) => {
   }
 };
 
-/**
- * POST /subscriptions/paystack/webhook — Paystack's webhook, public (no
- * JWT). Same guarded outcome + idempotent-activation shape as
- * handleMpesaCallback. Failed charges are confirmed through Paystack's API.
- */
 export const handlePaystackWebhook = async (req, res) => {
   try {
-    const provider = getPaymentProvider('bank');
-    const signature = req.headers['x-paystack-signature'];
-    let config;
-    try {
-      config = await provider.getConfig();
-    } catch (err) {
-      console.error('[Paystack Webhook] Not configured:', err.message);
-      return res.status(200).json({ received: true });
-    }
-    if (!verifyWebhookSignature({
-      rawBody: req.rawBody,
-      signature,
-      secretKey: config.secretKey,
-      signedHeader: req.headers['paystack-signature'],
-      signingSecret: process.env.PAYSTACK_WEBHOOK_SIGNING_SECRET,
-    })) {
-      console.error('[Paystack Webhook] Invalid signature');
+    const { secretKey } = await getPaystackConfig();
+    if (!verifyWebhookSignature(req.rawBody, req.headers['x-paystack-signature'], secretKey)) {
       return res.status(401).json({ message: 'Invalid signature' });
     }
-
-    const parsed = provider.parseCallback(req.body);
-    if (req.body?.event === 'charge.failed') {
-      const reference = parsed.providerRef;
-      if (typeof reference !== 'string' || !reference.trim()) return res.status(200).json({ received: true });
-      const payment = await SubscriptionPayment.findOne({ provider: 'bank', providerRef: reference });
-      if (payment) {
-        await reconcilePayment(payment);
-        if (['pending', 'timeout'].includes(payment.status)) return res.status(503).json({ received: false });
+    const event = req.body?.event;
+    const reference = event === 'charge.success' ? req.body?.data?.reference
+      : req.body?.data?.transaction?.reference ?? req.body?.data?.transaction_reference;
+    if (typeof reference === 'string' && reference && (event === 'charge.success' || /^(refund|charge\.dispute)\./.test(event ?? ''))) {
+      const payment = await SubscriptionPayment.findOne({ provider: { $in: ['bank', 'card', 'airtel'] }, providerRef: reference });
+      if (payment && isPaystackProvider(payment.provider)) {
+        if (event === 'charge.success') await reconcilePayment(payment, { throwOnQueryError: true });
+        else await SubscriptionPayment.updateOne({ _id: payment._id }, { $addToSet: { paymentReviewEvents: event } });
       }
-      return res.status(200).json({ received: true });
     }
-    if (req.body?.event !== 'charge.success' || !parsed.success) {
-      return res.status(200).json({ received: true });
-    }
-
-    if (typeof parsed.providerRef !== 'string' || !parsed.providerRef.trim()) {
-      return res.status(200).json({ received: true });
-    }
-    const candidate = await SubscriptionPayment.findOne({ provider: 'bank', providerRef: parsed.providerRef });
-    if (!candidate) return res.status(200).json({ received: true });
-    // Check the amount before recording success, including late callbacks.
-    const mismatch = paystackAmountMismatch(candidate, parsed.amountKobo, parsed.currency);
-    const { payment, changed } = await recordPaymentOutcome(candidate._id, {
-      status: mismatch ? 'failed' : 'success',
-      resultCode: parsed.resultCode,
-      errorMessage: mismatch ?? null,
-      ...(!mismatch && { receipt: parsed.receipt, transactionDate: new Date() }),
-      callbackPayload: req.body,
-      callbackReceivedAt: new Date(),
-    });
-    if (!payment) return res.status(200).json({ received: true });
-    if (payment.status === 'success' && !payment.periodEnd) await applySuccessfulPayment(payment);
-    if (!changed) return res.status(200).json({ received: true });
-    if (mismatch) {
-      console.error('[Paystack Webhook]', mismatch, 'payment', String(payment._id));
-      return res.status(200).json({ received: true });
-    }
-
-    logAudit({
-      shopId: payment.shop,
-      action: 'subscription.payment.success',
-      entityType: 'SubscriptionPayment',
-      entityId: payment._id,
-      details: { resultCode: parsed.resultCode, receipt: parsed.receipt, amount: payment.amount },
-    }).catch(() => {});
-
-    return res.status(200).json({ received: true });
+    return res.json({ received: true });
   } catch (err) {
-    console.error('[Paystack Webhook] Processing error:', err.message);
-    // Let the provider retry rather than acknowledging incomplete processing.
+    console.error('[Paystack] Webhook reconciliation failed:', err.message);
     return res.status(503).json({ received: false });
   }
 };
@@ -1079,16 +924,13 @@ export const recheckPayment = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Payment not found' });
     }
 
-    const { verificationUnavailable } = await reconcilePayment(payment);
+    await reconcilePayment(payment);
 
     return res.json({
       success: true,
       data: {
         paymentId: payment._id,
         ...paymentClientState(payment),
-        ...(verificationUnavailable && payment.status === 'pending' && !isCheckoutReleased(payment) && {
-          errorMessage: 'We could not check with the payment provider. Your payment is still unconfirmed.',
-        }),
         provider: payment.provider,
         amount: payment.amount,
         additionalCharge: payment.additionalCharge ?? 0,

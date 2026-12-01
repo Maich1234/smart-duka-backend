@@ -3,7 +3,7 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import PaymentVerificationSession from '../models/PaymentVerificationSession.js';
 import { sendEmail } from '../utils/email.js';
-import { sendSMS } from './africasTalkingService.js';
+import { sendSMS } from './bongaSmsService.js';
 
 const OTP_TTL_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5;

@@ -1,3 +1,4 @@
+import { requirePaidShop } from '../../middlewares/requirePaidShop.js';
 import express from 'express';
 import {
   getSuppliers,
@@ -20,8 +21,8 @@ router.use(protect);
 router.get('/', staffOrOwner, validate(supplierQuerySchema, 'query'), getSuppliers);
 router.get('/:id', staffOrOwner, getSupplierById);
 // idempotency: creates/edits can be queued offline and retried.
-router.post('/', staffOrOwner, idempotency, validate(createSupplierSchema), createSupplier);
-router.put('/:id', staffOrOwner, idempotency, validate(updateSupplierSchema), updateSupplier);
-router.delete('/:id', staffOrOwner, deleteSupplier);
+router.post('/', requirePaidShop, staffOrOwner, idempotency, validate(createSupplierSchema), createSupplier);
+router.put('/:id', requirePaidShop, staffOrOwner, idempotency, validate(updateSupplierSchema), updateSupplier);
+router.delete('/:id', requirePaidShop, staffOrOwner, deleteSupplier);
 
 export default router;

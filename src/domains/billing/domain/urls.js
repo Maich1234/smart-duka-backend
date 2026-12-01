@@ -19,7 +19,7 @@ export function getSubscriptionCallbackUrl() {
     const url = new URL(base);
     if (url.protocol !== 'https:' || url.search || url.hash || url.username || url.password) return null;
     const callbackPath = /\/(?:subscriptions\/)*mpesa\/callback\/?$/;
-    if (!callbackPath.test(url.pathname)) return dedicated ? url.toString() : null;
+    if (!callbackPath.test(url.pathname)) return null;
 
     url.pathname = url.pathname.replace(callbackPath, '/subscriptions/mpesa/callback');
     return url.toString();

@@ -1,5 +1,6 @@
 /** Pure check, exported for unit testing without a request object. */
-export const hasAiEnabled = (shop) => Boolean(shop?.aiEnabled);
+export const AI_CONSENT_VERSION = 1;
+export const hasAiEnabled = (shop) => shop?.aiEnabled === true && shop.aiConsentVersion === AI_CONSENT_VERSION;
 
 /**
  * Gates a route behind Shop.aiEnabled — the owner's independent opt-in/out

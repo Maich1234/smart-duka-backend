@@ -16,6 +16,7 @@ export default {
     const platform = await PlatformConfig.get();
     const mpesa = platform.mpesa;
     const missing = [];
+    if (!process.env.ENCRYPTION_KEY) missing.push('Server encryption key');
     if (!mpesa?.enabled) missing.push('M-Pesa is not enabled');
     if (!mpesa?.shortcode) missing.push('Shortcode');
     if (!mpesa?.consumerKey) missing.push('Consumer Key');
@@ -33,16 +34,13 @@ export default {
    * Sends an STK Push to the shop owner's phone.
    * Returns { providerRef, merchantRequestId, phoneNumber }.
    */
-  async charge({ phoneNumber, amount, reference, callbackUrl }) {
-    const config = await this.getConfig();
+  async charge({ phoneNumber, amount, callbackUrl, config }) {
+    config ??= await this.getConfig();
     const result = await initiateSTKPush({
       config,
-      transactionType: process.env.SUBSCRIPTION_MPESA_TRANSACTION_TYPE === 'CustomerBuyGoodsOnline'
-        ? 'CustomerBuyGoodsOnline' : 'CustomerPayBillOnline',
-      receivingShortcode: process.env.SUBSCRIPTION_MPESA_PARTY_B?.trim() || config.shortcode,
       phoneNumber,
       amount,
-      accountReference: reference || 'DUKANA',
+      accountReference: 'DUQANA',
       transactionDesc: 'Subscription',
       callbackUrl,
     });
@@ -62,6 +60,7 @@ export default {
       resultCode: parsed.resultCode,
       resultDesc: parsed.resultDesc,
       receipt: parsed.mpesaReceiptNumber ?? null,
+      amount: parsed.amount,
     };
   },
 

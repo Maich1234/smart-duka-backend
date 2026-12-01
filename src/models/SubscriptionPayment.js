@@ -33,7 +33,7 @@ const subscriptionPaymentSchema = new mongoose.Schema({
   // referral discount — no provider was ever charged.
   provider: {
     type: String,
-    enum: ['mpesa', 'card', 'bank', 'free'],
+    enum: ['mpesa', 'card', 'airtel', 'bank', 'free'],
     required: true,
   },
   // Provider correlation ids (M-Pesa: CheckoutRequestID / MerchantRequestID).
@@ -43,6 +43,7 @@ const subscriptionPaymentSchema = new mongoose.Schema({
   initiationState: { type: String, enum: ['starting', 'submitted', 'uncertain'] },
   // Publishable checkout key, never the provider secret. Needed for replay.
   checkoutPublicKey: { type: String },
+  checkoutUrl: { type: String },
   phoneNumber: { type: String },
   status: {
     type: String,
@@ -55,9 +56,9 @@ const subscriptionPaymentSchema = new mongoose.Schema({
   transactionDate: { type: Date },
   // Set only after validating a provider confirmation, before activation.
   providerConfirmedAt: { type: Date },
-  // The service period this payment covers, set when the charge succeeds.
   checkoutPeriodKey: { type: String },
   duplicateOf: { type: mongoose.Schema.Types.ObjectId, ref: 'SubscriptionPayment' },
+  // The service period this payment covers, set when the charge succeeds.
   periodStart: { type: Date },
   periodEnd: { type: Date },
   promotion: {
@@ -76,6 +77,7 @@ const subscriptionPaymentSchema = new mongoose.Schema({
   errorMessage: { type: String },
   // Raw webhook payload for audit trail.
   callbackPayload: { type: mongoose.Schema.Types.Mixed },
+  mpesaConfirmationMismatch: { type: Boolean },
   paymentReviewEvents: { type: [String], default: undefined },
   callbackReceivedAt: { type: Date },
   requestedBy: {

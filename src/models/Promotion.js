@@ -19,6 +19,9 @@ const promotionSchema = new mongoose.Schema({
   },
   // percentage: 0–100; fixed: amount in the plan currency (KES).
   discountValue: { type: Number, required: true, min: 0 },
+  automatic: { type: Boolean, default: false },
+  firstPaymentOnly: { type: Boolean, default: false },
+  billingCycles: [{ type: String, enum: ['monthly', 'quarterly', 'yearly'] }],
   startsAt: { type: Date, default: null },
   endsAt: { type: Date, default: null },
   maxRedemptions: { type: Number, default: null, min: 1 },

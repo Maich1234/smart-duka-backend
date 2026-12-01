@@ -1,13 +1,12 @@
+import { isPaystackProvider } from '../infra/payments/paystackProviders.js';
+import SubscriptionPayment from '../../../models/SubscriptionPayment.js';
 import { getPaymentProvider } from '../infra/payments/index.js';
-import { paystackAmountMismatch } from '../domain/fraud.js';
 import { applySuccessfulPayment } from './applySuccessfulPayment.js';
 import { cleanupFailedSeatPayment } from './seatCleanup.js';
 import { recordPaymentOutcome } from './recordPaymentOutcome.js';
 
-// M-Pesa result codes, plus Paystack's own textual transaction statuses —
-// distinct alphabets, no collision risk sharing one set.
-const DEFINITIVE_FAILURE_CODES = new Set(['1032', '1037', '1001', '1', '2001', '1025', 'failed', 'abandoned', 'reversed']);
-const CANCELLED_CODES = new Set(['1032', 'abandoned']);
+const DEFINITIVE_FAILURE_CODES = new Set(['1032', '1037', '1001', '1', '2001', '1025']);
+const CANCELLED_CODES = new Set(['1032']);
 
 /**
  * Re-verifies a payment directly against Safaricom's STK Push Query — the
@@ -21,7 +20,7 @@ const CANCELLED_CODES = new Set(['1032', 'abandoned']);
  * receipt when Safaricom's status query itself can't supply one — unlike
  * the callback, the query response never includes the receipt number.
  */
-export async function reconcilePayment(payment, { receiptHint } = {}) {
+export async function reconcilePayment(payment, { receiptHint, throwOnQueryError = false } = {}) {
   // Subscription payments mark completion via periodEnd; seat-addition
   // payments never set it (there's no period to extend), so they're
   // considered resolved once their status says success.
@@ -32,12 +31,16 @@ export async function reconcilePayment(payment, { receiptHint } = {}) {
 
   // A previous authenticated callback already confirmed the money. Repair
   // activation directly; provider downtime must not strand that confirmation.
-  if (payment.status === 'success' && (payment.provider !== 'bank' || payment.providerConfirmedAt)) {
+  if (payment.status === 'success' && (!isPaystackProvider(payment.provider) || payment.providerConfirmedAt)) {
     await applySuccessfulPayment(payment);
     return { payment, changed: true };
   }
-  if (!payment.providerRef) return { payment, changed: false };
+  if (!payment.providerRef || (payment.provider === 'mpesa' && payment.mpesaConfirmationMismatch)) {
+    return { payment, changed: false };
+  }
 
+  const usesPaystack = isPaystackProvider(payment.provider);
+  if (!usesPaystack && payment.provider !== 'mpesa') return { payment, changed: false };
   const provider = getPaymentProvider(payment.provider);
   if (!provider.queryStatus) {
     return { payment, changed: false };
@@ -47,24 +50,30 @@ export async function reconcilePayment(payment, { receiptHint } = {}) {
   try {
     result = await provider.queryStatus({ checkoutRequestId: payment.providerRef });
   } catch (err) {
+    if (throwOnQueryError) throw err;
     console.error('[Subscriptions] reconcilePayment query failed:', err.message);
     return { payment, changed: false, verificationUnavailable: true };
   }
 
-  if (result.success || (result.resultCode && DEFINITIVE_FAILURE_CODES.has(result.resultCode))) {
-    const mismatch = result.success ? paystackAmountMismatch(payment, result.amountKobo, result.currency) : null;
-    const status = result.success && !mismatch ? 'success'
+  if (usesPaystack && result.success && (result.amountMinor !== Math.round(payment.amount * 100) || result.currency !== payment.currency
+    || (payment.provider === 'card' && result.channel !== 'card') || (payment.provider === 'airtel' && result.channel !== 'mobile_money'))) {
+    await SubscriptionPayment.updateOne({ _id: payment._id }, { $addToSet: { paymentReviewEvents: 'paystack.confirmation_mismatch' } });
+    return { payment, changed: false };
+  }
+  const failed = usesPaystack ? ['failed', 'abandoned', 'reversed'].includes(result.resultCode) : DEFINITIVE_FAILURE_CODES.has(result.resultCode);
+  if (result.success || failed) {
+    const status = result.success ? 'success'
       : CANCELLED_CODES.has(result.resultCode) ? 'cancelled' : 'failed';
     const outcome = {
       status,
       resultCode: result.resultCode,
-      errorMessage: mismatch ?? (result.success ? null : result.resultDesc ?? 'Payment did not complete.'),
+      errorMessage: result.success ? null : result.resultDesc ?? 'Payment did not complete.',
       ...(status === 'success' && {
-        receipt: payment.receipt ?? receiptHint ?? null,
+        receipt: payment.receipt ?? result.receipt ?? receiptHint ?? null,
         transactionDate: payment.transactionDate ?? new Date(),
       }),
     };
-    const recorded = await recordPaymentOutcome(payment._id, outcome);
+    const recorded = await recordPaymentOutcome(payment._id, outcome, { rejectMpesaMismatch: payment.provider === 'mpesa' });
     if (!recorded.payment) return { payment, changed: false };
     const needsActivation = recorded.payment.status === 'success' && !recorded.payment.periodEnd;
     if (recorded.payment.status === 'success') {

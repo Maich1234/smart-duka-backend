@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import Product from '../models/Product.js';
 import Sale from '../models/Sale.js';
 import MpesaTransaction from '../models/MpesaTransaction.js';
+import MpesaReceiptClaim from '../models/MpesaReceiptClaim.js';
 import Customer from '../models/Customer.js';
 import { signReceiptToken } from '../utils/receiptToken.js';
 import { resolveSaleLine, SaleLineError } from './pricingEngine.js';
@@ -113,6 +114,7 @@ export const createSaleTransaction = async ({
   // one. A shop that takes M-Pesa on a Pochi or a personal number has no STK
   // Push and no way to produce a transaction id; that sale records like cash.
   let mpesaTx = null;
+  const enteredReceipt = typeof mpesaReceiptNumber === 'string' ? mpesaReceiptNumber.trim().toUpperCase() : '';
   if (paymentMethod === MPESA_METHOD_KEY) {
     if (mpesaTransactionId) {
       // Normal STK push flow — confirm the transaction succeeded
@@ -123,15 +125,17 @@ export const createSaleTransaction = async ({
       if (mpesaTx.saleId) {
         throw new SaleRejection(400, 'This M-Pesa transaction has already been linked to a sale.');
       }
-    } else if (mpesaReceiptNumber) {
-      // Offline manual entry — staff entered the code from the customer's confirmation SMS.
-      // Try to link to an existing Safaricom transaction if the callback has already arrived.
-      mpesaTx = await MpesaTransaction.findOne({ mpesaReceiptNumber, shop }).catch(() => null);
+    } else if (enteredReceipt) {
+      mpesaTx = await MpesaTransaction.findOne({ mpesaReceiptNumber: enteredReceipt, shop });
       if (mpesaTx?.saleId) {
         throw new SaleRejection(400, 'This M-Pesa receipt has already been linked to a sale.');
       }
     }
   }
+
+  const receipt = paymentMethod === MPESA_METHOD_KEY
+    ? (mpesaTx?.mpesaReceiptNumber?.trim().toUpperCase() || enteredReceipt)
+    : '';
 
   // A removed method cannot start a new sale. A previously confirmed M-Pesa
   // payment is settlement of money already received, not a new payment attempt.
@@ -286,14 +290,26 @@ export const createSaleTransaction = async ({
         staff: user._id,
         ...(saleCustomer ? { customer: saleCustomer._id, customerName: saleCustomer.name } : {}),
         ...(activeShift ? { shift: activeShift._id } : {}),
-        ...(mpesaTx ? {
-          mpesaTransactionId: mpesaTx._id,
-          mpesaReceiptNumber: mpesaTx.mpesaReceiptNumber,
-        } : mpesaReceiptNumber ? {
-          // Offline manual entry — receipt number recorded as-is; no linked transaction yet
-          mpesaReceiptNumber,
+        ...(mpesaTx ? { mpesaTransactionId: mpesaTx._id } : {}),
+        ...(receipt ? {
+          mpesaReceiptNumber: receipt,
+          mpesaVerificationStatus: mpesaTx ? 'verified' : 'unverified',
         } : {}),
       }], { session });
+
+      if (receipt) {
+        const existing = await Sale.exists({ shop, mpesaReceiptNumber: receipt, _id: { $ne: sale._id } })
+          .collation({ locale: 'en', strength: 2 }).session(session);
+        if (existing) {
+          throw new SaleRejection(409, 'This M-Pesa receipt is already recorded for this shop.', 'MPESA_RECEIPT_ALREADY_RECORDED');
+        }
+        try {
+          await MpesaReceiptClaim.create([{ _id: `${shop}:${receipt}`, sale: sale._id }], { session });
+        } catch (error) {
+          if (error.code !== 11000) throw error;
+          throw new SaleRejection(409, 'This M-Pesa receipt is already recorded for this shop.', 'MPESA_RECEIPT_ALREADY_RECORDED');
+        }
+      }
 
       // Claim the M-Pesa transaction atomically, inside the same transaction
       // as the sale it pays for. The `mpesaTx.saleId` check above ran before

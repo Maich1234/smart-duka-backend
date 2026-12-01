@@ -156,9 +156,8 @@ const saleSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'MpesaTransaction',
   },
-  mpesaReceiptNumber: {
-    type: String,
-  },
+  mpesaReceiptNumber: { type: String, trim: true, uppercase: true },
+  mpesaVerificationStatus: { type: String, enum: ['verified', 'unverified'] },
   staff: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
@@ -244,6 +243,7 @@ saleSchema.index({ 'refund.originatorConversationId': 1 }, { sparse: true });
 // Existing databases carry the old `invoiceNumber_1` index — it must be dropped
 // or it keeps rejecting those sales. See scripts/fixInvoiceNumbering.mjs.
 saleSchema.index({ shop: 1, invoiceNumber: 1 }, { unique: true });
+saleSchema.index({ shop: 1, mpesaReceiptNumber: 1 }, { collation: { locale: 'en', strength: 2 } });
 
 // Runs inside the caller's session when there is one — saleController creates
 // sales inside withTransaction, and joining that transaction is what lets an

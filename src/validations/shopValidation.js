@@ -29,6 +29,15 @@ const paymentMethodsSchema = Joi.array()
     return methods;
   });
 
+export const updateAiConsentSchema = Joi.object({
+  aiEnabled: Joi.boolean().required(),
+  aiConsentVersion: Joi.when('aiEnabled', {
+    is: true,
+    then: Joi.number().valid(1).required(),
+    otherwise: Joi.forbidden(),
+  }),
+}).unknown(false);
+
 export const updateShopConfigSchema = Joi.object({
   name: Joi.string().trim().min(1).optional(),
   address: Joi.string().allow('').optional(),
@@ -46,7 +55,6 @@ export const updateShopConfigSchema = Joi.object({
   showStaffCommission: Joi.boolean().optional(),
   purchasingEnabled: Joi.boolean().optional(),
   purchaseCostAllocationMethod: Joi.string().valid('quantity', 'value', 'none').optional(),
-  aiEnabled: Joi.boolean().optional(),
   barcodeScanningEnabled: Joi.boolean().optional(),
   quotationTemplate: Joi.string().valid('classic', 'modern', 'minimal').optional(),
   paymentMethods: paymentMethodsSchema.optional(),

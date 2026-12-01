@@ -8,6 +8,33 @@ import { restoreSaleStock } from '../services/saleStockService.js';
 import { logAudit } from '../services/auditLogService.js';
 import B2CTransaction from '../models/B2CTransaction.js';
 import { notifyCommissionPayoutResult } from '../services/adminNotifyService.js';
+import User from '../models/User.js';
+import { sendPushToUser } from '../utils/push.js';
+
+export const notifyOwnersPaymentReceived = async (transaction) => {
+  const owners = await User.find({ shop: transaction.shop, role: 'owner', isActive: true });
+  const amount = Number(transaction.amount).toLocaleString('en-KE', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+  for (const owner of owners) {
+    await sendPushToUser(owner, {
+      title: 'M-Pesa payment received',
+      body: `KES ${amount} received. Receipt ${transaction.mpesaReceiptNumber}.`,
+      data: {
+        type: 'payment_received',
+        transactionId: String(transaction._id),
+        receipt: transaction.mpesaReceiptNumber,
+      },
+      dedupeKey: `mpesa-payment:${transaction._id}`,
+    });
+  }
+};
+
+const notifyPaymentReceivedBestEffort = async (transaction) => {
+  await notifyOwnersPaymentReceived(transaction)
+    .catch((err) => console.error('[M-Pesa Callback] Owner payment notification failed:', err.message));
+};
 
 /** Validates that all required M-Pesa config fields are present and non-empty. */
 function validateMpesaConfig(mpesa) {
@@ -101,6 +128,7 @@ export const initiatePayment = async (req, res) => {
     if (!CALLBACK_URL) {
       return res.status(503).json({
         success: false,
+        code: 'MPESA_CALLBACK_UNAVAILABLE',
         message: 'MPESA_CALLBACK_URL or MPESA_CALLBACK_SECRET is not configured on the server. Contact the app administrator.',
       });
     }
@@ -137,7 +165,7 @@ export const initiatePayment = async (req, res) => {
         amount,
         accountReference: accountReference || 'DuQana',
         transactionDesc: 'Sale Payment',
-        callbackUrl: CALLBACK_URL,
+        callbackUrl: `${CALLBACK_URL}/${transaction._id}`,
       });
     } catch (err) {
       // Network failures can occur AFTER Safaricom has accepted a request.
@@ -226,47 +254,72 @@ export const getTransactionStatus = async (req, res) => {
  * Validates, updates the transaction record, and prevents duplicate processing.
  */
 export const handleCallback = async (req, res) => {
-  res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
-
+  const accepted = () => res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
+  const transactionId = req.params?.transactionId;
+  if (transactionId && !mongoose.isValidObjectId(transactionId)) return accepted();
+  if (!req.body?.Body?.stkCallback) return accepted();
   try {
     const parsed = parseSTKCallback(req.body);
-
-    if (!parsed.checkoutRequestId) return;
-    const transaction = await MpesaTransaction.findOne({ checkoutRequestId: parsed.checkoutRequestId });
-    if (!transaction) {
-      console.error('[M-Pesa Callback] Unknown checkoutRequestId:', parsed.checkoutRequestId);
-      return;
+    if (typeof parsed.checkoutRequestId !== 'string' || !parsed.checkoutRequestId || !/^\d+$/.test(parsed.resultCode)) {
+      return accepted();
     }
-    if (!['pending', 'initiating', 'timeout'].includes(transaction.status)) return;
+
+    const transaction = await MpesaTransaction.findOne(
+      transactionId ? { _id: transactionId } : { checkoutRequestId: parsed.checkoutRequestId },
+    );
+    if (!transaction) {
+      console.warn('[M-Pesa Callback] No transaction matched');
+      return accepted();
+    }
+    if (transaction.status === 'success') {
+      await notifyPaymentReceivedBestEffort(transaction);
+      return accepted();
+    }
+    if (!['pending', 'initiating', 'timeout'].includes(transaction.status)) return accepted();
+    const providerIds = { checkoutRequestId: parsed.checkoutRequestId };
+    if (typeof parsed.merchantRequestId === 'string' && parsed.merchantRequestId) {
+      providerIds.merchantRequestId = parsed.merchantRequestId;
+    }
+    if (Object.entries(providerIds).some(([key, value]) => transaction[key] && transaction[key] !== value)) {
+      console.warn('[M-Pesa Callback] Provider identifiers did not match');
+      return accepted();
+    }
 
     // Never accept a success that does not reconcile with the requested amount
     // or lacks a provider receipt. A mismatch remains unresolved for investigation.
+    const receipt = typeof parsed.mpesaReceiptNumber === 'string' ? parsed.mpesaReceiptNumber.trim().toUpperCase() : '';
     if (parsed.success && (
-      !parsed.mpesaReceiptNumber ||
+      !receipt ||
       !Number.isFinite(Number(parsed.amount)) ||
       Number(parsed.amount) !== Math.ceil(transaction.amount)
     )) {
-      console.error('[M-Pesa Callback] Success amount or receipt mismatch:', parsed.checkoutRequestId);
-      return;
+      console.warn('[M-Pesa Callback] Success amount or receipt mismatch');
+      return accepted();
     }
 
     const nextStatus = parsed.success ? 'success'
       : String(parsed.resultCode) === '1032' ? 'cancelled'
       : ['1037', '1001'].includes(String(parsed.resultCode)) ? 'timeout' : 'failed';
     const updated = await MpesaTransaction.findOneAndUpdate(
-      { _id: transaction._id, status: { $in: ['pending', 'initiating', 'timeout'] } },
+      {
+        _id: transaction._id,
+        status: { $in: ['pending', 'initiating', 'timeout'] },
+        $and: Object.entries(providerIds).map(([key, value]) => ({ [key]: { $in: [null, value] } })),
+      },
       { $set: {
+        ...providerIds,
         status: nextStatus,
         callbackPayload: req.body,
         callbackReceivedAt: new Date(),
         resultCode: String(parsed.resultCode),
         ...(parsed.success
-          ? { mpesaReceiptNumber: parsed.mpesaReceiptNumber, transactionDate: new Date(), errorMessage: null }
+          ? { mpesaReceiptNumber: receipt, transactionDate: new Date(), errorMessage: null }
           : { errorMessage: parsed.resultDesc }),
       } },
       { new: true },
     );
-    if (!updated) return;
+    if (!updated) return accepted();
+    if (updated.status === 'success') await notifyPaymentReceivedBestEffort(updated);
 
     logAudit({
       shopId: updated.shop,
@@ -275,8 +328,10 @@ export const handleCallback = async (req, res) => {
       entityId: transaction._id,
       details: { resultCode: parsed.resultCode, mpesaReceiptNumber: parsed.mpesaReceiptNumber },
     }).catch(() => {});
+    return accepted();
   } catch (err) {
     console.error('[M-Pesa Callback] Processing error:', err.message);
+    return res.status(503).json({ ResultCode: 1, ResultDesc: 'Processing incomplete. Please retry.' });
   }
 };
 
@@ -368,89 +423,81 @@ export const handleReversalTimeout = async (req, res) => {
   }
 };
 
-/**
- * Safaricom B2C result callback — the outcome of a payout initiated via
- * POST /internal/b2c/payout (see controllers/internal/b2cController.js).
- * Same ack-first, idempotency-checked shape as handleReversalResult.
- */
+/** Store the provider outcome before acknowledging it, including early results. */
 export const handleB2CResult = async (req, res) => {
-  res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
-
   try {
     const parsed = parseB2CResult(req.body);
-
-    const transaction = await B2CTransaction.findOne({ conversationId: parsed.conversationId });
-    if (!transaction) {
-      console.error('[M-Pesa B2C] Unknown conversation id:', parsed.conversationId);
-      return;
+    const { attemptId } = req.params ?? {};
+    if (!parsed.conversationId || !/^\d+$/.test(parsed.resultCode)) {
+      return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
     }
-    // Duplicate callback delivery — never process twice.
-    if (transaction.status !== 'pending') return;
-
-    transaction.status = parsed.success ? 'completed' : 'failed';
-    transaction.resultCode = parsed.resultCode;
-    transaction.resultDesc = parsed.resultDesc;
-    if (parsed.success) {
-      transaction.mpesaReceiptNumber = parsed.mpesaReceiptNumber;
-      transaction.transactionCompletedAt = parsed.transactionCompletedAt ? new Date(parsed.transactionCompletedAt) : new Date();
+    const lookup = attemptId
+      ? { attemptId, $or: [{ conversationId: parsed.conversationId }, { conversationId: /^reserved:/ }] }
+      : { conversationId: parsed.conversationId };
+    const transaction = await B2CTransaction.findOne(lookup);
+    if (!transaction || transaction.status !== 'pending' ||
+        (transaction.originatorConversationId && transaction.originatorConversationId !== parsed.originatorConversationId)) {
+      return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
     }
-    await transaction.save();
-
-    const delivered = await notifyCommissionPayoutResult({
-      reference: transaction.reference,
-      status: transaction.status,
-      mpesaReceiptNumber: transaction.mpesaReceiptNumber,
-      resultDesc: transaction.resultDesc,
-    });
-    if (delivered) {
-      transaction.reconciledAt = new Date();
-      await transaction.save();
+    if (parsed.success && (!parsed.mpesaReceiptNumber ||
+        (parsed.transactionAmount != null && Number(parsed.transactionAmount) !== Math.ceil(transaction.amount)))) {
+      console.error('[M-Pesa B2C] Result needs reconciliation:', String(transaction._id));
+      return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
     }
+
+    const settled = await B2CTransaction.findOneAndUpdate(
+      { _id: transaction._id, attemptId: transaction.attemptId ?? null, status: 'pending', ...lookup },
+      { $set: {
+        status: parsed.success ? 'completed' : 'failed',
+        conversationId: parsed.conversationId,
+        originatorConversationId: parsed.originatorConversationId,
+        resultCode: parsed.resultCode,
+        resultDesc: parsed.resultDesc,
+        ...(parsed.success && { mpesaReceiptNumber: parsed.mpesaReceiptNumber, transactionCompletedAt: new Date() }),
+      } },
+      { new: true },
+    );
+    if (settled) {
+      const delivered = await notifyCommissionPayoutResult({
+        reference: settled.reference,
+        attemptId: settled.attemptId,
+        conversationId: settled.conversationId,
+        status: settled.status,
+        mpesaReceiptNumber: settled.mpesaReceiptNumber,
+        resultDesc: settled.resultDesc,
+      });
+      if (delivered) {
+        await B2CTransaction.updateOne(
+          { _id: settled._id, attemptId: settled.attemptId ?? null, status: settled.status },
+          { $set: { reconciledAt: new Date() } },
+        );
+      }
+    }
+    return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
   } catch (err) {
     console.error('[M-Pesa B2C] Processing error:', err.message);
+    return res.status(503).json({ ResultCode: 1, ResultDesc: 'Processing incomplete. Please retry.' });
   }
 };
 
-/**
- * Safaricom B2C queue-timeout endpoint — the request never reached the
- * processor. Same shape as handleReversalTimeout.
- */
+/** A queue timeout leaves the payout unresolved until a definitive result. */
 export const handleB2CTimeout = async (req, res) => {
-  res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
-
   try {
     const originatorId = req.body?.Result?.OriginatorConversationID ?? req.body?.OriginatorConversationID;
-    if (!originatorId) return;
-
-    const transaction = await B2CTransaction.findOne({ originatorConversationId: originatorId });
-    if (!transaction || transaction.status !== 'pending') return;
-
-    transaction.status = 'failed';
-    transaction.resultDesc = 'Timed out in Safaricom queue';
-    await transaction.save();
-
-    const delivered = await notifyCommissionPayoutResult({
-      reference: transaction.reference,
-      status: transaction.status,
-      resultDesc: transaction.resultDesc,
-    });
-    if (delivered) {
-      transaction.reconciledAt = new Date();
-      await transaction.save();
+    const { attemptId } = req.params ?? {};
+    if (attemptId || (typeof originatorId === 'string' && originatorId)) {
+      await B2CTransaction.updateOne(
+        { ...(attemptId ? { attemptId } : { originatorConversationId: originatorId }), status: 'pending' },
+        { $set: { resultDesc: 'Safaricom queue timed out. Reconcile this payout before retrying.' } },
+      );
     }
+    return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
   } catch (err) {
     console.error('[M-Pesa B2C Timeout] Processing error:', err.message);
+    return res.status(503).json({ ResultCode: 1, ResultDesc: 'Processing incomplete. Please retry.' });
   }
 };
 
-/** Links a completed M-Pesa transaction to a sale after it's been recorded. */
-export const linkTransactionToSale = async (transactionId, saleId) => {
-  await MpesaTransaction.findByIdAndUpdate(transactionId, { saleId });
-};
-
-/**
- * Looks up a transaction by the M-Pesa receipt number the customer received via SMS.
- */
 export const verifyByReceipt = async (req, res) => {
   try {
     const shopId = req.user.shop._id ?? req.user.shop;

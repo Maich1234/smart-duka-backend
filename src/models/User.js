@@ -15,6 +15,7 @@ const userSchema = new mongoose.Schema({
     lowercase: true,
     trim: true,
   },
+  ownerGmailMailbox: { type: String, select: false, unique: true, sparse: true },
   password: {
     type: String,
     required: [true, 'Password is required'],

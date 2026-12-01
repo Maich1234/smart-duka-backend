@@ -43,8 +43,8 @@ export function withMpesaCallbackSecret(baseUrl) {
   return `${baseUrl.replace(/\/+$/, '')}/${secret}`;
 }
 
-function getTimestamp(offsetHours = 0) {
-  return new Date(Date.now() + offsetHours * 60 * 60 * 1000)
+function getTimestamp() {
+  return new Date()
     .toISOString()
     .replace(/[-T:.Z]/g, '')
     .slice(0, 14);
@@ -69,12 +69,6 @@ async function getAccessToken(config) {
   } catch (err) {
     throw new Error('Failed to decrypt M-Pesa credentials. The ENCRYPTION_KEY may have changed. Please re-save your M-Pesa configuration in Profile → Payments.');
   }
-
-  console.info('[M-Pesa] OAuth credentials loaded', {
-    environment: config.environment,
-    consumerKeyFingerprint: stkReference(consumerKey),
-    consumerSecretFingerprint: stkReference(consumerSecret),
-  });
 
   const credentials = Buffer.from(`${consumerKey}:${consumerSecret}`).toString('base64');
 
@@ -107,26 +101,24 @@ async function getAccessToken(config) {
  * Sends an STK Push (Lipa Na M-Pesa Online) request to the customer's phone.
  * Returns the Safaricom CheckoutRequestID used for status polling.
  */
-export async function initiateSTKPush({
-  config, phoneNumber, amount, accountReference, transactionDesc, callbackUrl,
-  transactionType = 'CustomerPayBillOnline', receivingShortcode = config.shortcode,
-}) {
+export async function initiateSTKPush({ config, phoneNumber, amount, accountReference, transactionDesc, callbackUrl }) {
   const baseUrl = getBaseUrl(config.environment);
   let accessToken;
   try {
     accessToken = await getAccessToken(config);
   } catch (error) {
     console.warn('[M-Pesa STK] OAuth failed', { environment: config.environment, error: stkDiagnosticText(error.message) });
-    throw Object.assign(new Error('M-Pesa could not authenticate the request. No prompt was sent.'), { notDispatched: true });
+    error.stkNotSent = true;
+    throw error;
   }
 
   let passkey;
   try {
     passkey = decrypt(config.passkey);
   } catch (err) {
-    throw Object.assign(new Error('M-Pesa could not load the passkey. No prompt was sent.'), { notDispatched: true });
+    throw Object.assign(new Error('Failed to decrypt the M-Pesa passkey.'), { stkNotSent: true });
   }
-  const timestamp = getTimestamp(3);
+  const timestamp = getTimestamp();
   const password = buildPassword(config.shortcode, passkey, timestamp);
   const phone = normalizeKenyanPhone(phoneNumber);
 
@@ -134,10 +126,10 @@ export async function initiateSTKPush({
     BusinessShortCode: config.shortcode,
     Password: password,
     Timestamp: timestamp,
-    TransactionType: transactionType,
+    TransactionType: 'CustomerPayBillOnline',
     Amount: Math.ceil(amount),
     PartyA: phone,
-    PartyB: receivingShortcode,
+    PartyB: config.shortcode,
     PhoneNumber: phone,
     CallBackURL: callbackUrl,
     AccountReference: accountReference || 'DuQana',
@@ -149,8 +141,6 @@ export async function initiateSTKPush({
     transactionType: body.TransactionType,
     amount: body.Amount,
     callbackConfigured: Boolean(callbackUrl),
-    callbackSecretConfigured: Boolean(process.env.MPESA_CALLBACK_SECRET),
-    passkeyFingerprint: stkReference(passkey),
   });
 
   let response;
@@ -180,16 +170,18 @@ export async function initiateSTKPush({
     checkoutRef: stkReference(data.CheckoutRequestID),
   });
 
-  if (!response.ok || String(data.ResponseCode) !== '0') {
+  const responseCode = data.ResponseCode == null ? null : String(data.ResponseCode);
+  if (!response.ok || responseCode !== '0') {
     const errMsg = data.errorMessage || data.ResponseDescription || data.ResultDesc || `HTTP ${response.status}`;
-    const rejected = !data.CheckoutRequestID && !data.MerchantRequestID && Boolean(data.errorCode || (data.ResponseCode != null && String(data.ResponseCode) !== '0')) &&
-      response.status < 500 && ![408, 409, 425, 429].includes(response.status);
-    throw Object.assign(new Error(JSON.stringify({
-      errorMessage: stkDiagnosticText(errMsg), responseCode: data.ResponseCode ?? response.status,
-    })), {
-      notDispatched: rejected,
-      userMessage: rejected ? stkDiagnosticText(errMsg) : undefined,
-    });
+    const error = new Error(JSON.stringify({
+      errorMessage: stkDiagnosticText(errMsg),
+      responseCode: stkDiagnosticText(responseCode ?? data.errorCode ?? response.status),
+    }));
+    // Only an explicit Daraja rejection without checkout identifiers proves no prompt was accepted.
+    const rejected = (response.ok && responseCode != null && responseCode !== '0') ||
+      ([400, 401, 403].includes(response.status) && data.errorCode != null);
+    error.stkNotSent = rejected && !data.CheckoutRequestID && !data.MerchantRequestID;
+    throw error;
   }
 
   return {
@@ -207,7 +199,7 @@ export async function querySTKStatus({ config, checkoutRequestId }) {
   const baseUrl = getBaseUrl(config.environment);
   const accessToken = await getAccessToken(config);
   const passkey = decrypt(config.passkey);
-  const timestamp = getTimestamp(3);
+  const timestamp = getTimestamp();
   const password = buildPassword(config.shortcode, passkey, timestamp);
 
   const body = {
@@ -224,19 +216,11 @@ export async function querySTKStatus({ config, checkoutRequestId }) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(15000),
   });
 
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data) {
-    console.warn('[M-Pesa STK] Status query rejected', {
-      httpStatus: response.status,
-      checkoutRef: stkReference(checkoutRequestId),
-      code: stkDiagnosticText(data?.errorCode ?? data?.fault?.detail?.errorcode),
-    });
-    throw new Error(`M-Pesa status query failed (HTTP ${response.status}).`);
-  }
-  return data;
+  if (!response.ok) throw new Error(`M-Pesa STK query failed (HTTP ${response.status}).`);
+  return response.json();
 }
 
 /**
@@ -313,14 +297,13 @@ export async function initiateReversal({ config, transactionId, amount, remarks,
  * the final outcome to resultUrl later.
  */
 export async function initiateB2CPayment({ config, phoneNumber, amount, remarks, occasion, resultUrl, queueTimeoutUrl }) {
-  const baseUrl = getBaseUrl(config.environment);
-  const accessToken = await getAccessToken(config);
-
-  let securityCredential;
+  let baseUrl, accessToken, securityCredential;
   try {
+    baseUrl = getBaseUrl(config.environment);
+    accessToken = await getAccessToken(config);
     securityCredential = decrypt(config.securityCredential);
   } catch (err) {
-    throw new Error('Failed to decrypt the M-Pesa Security Credential. Please re-save the B2C credentials in platform settings.');
+    throw Object.assign(new Error('Could not prepare the M-Pesa payout. Check the platform credentials.', { cause: err }), { payoutNotStarted: true });
   }
 
   const body = {
@@ -388,7 +371,7 @@ export function parseB2CResult(callbackBody) {
     resultDesc: result.ResultDesc,
     originatorConversationId: result.OriginatorConversationID,
     conversationId: result.ConversationID,
-    mpesaReceiptNumber: getParam('TransactionReceipt'),
+    mpesaReceiptNumber: getParam('TransactionReceipt') ?? result.TransactionID,
     transactionAmount: getParam('TransactionAmount'),
     transactionCompletedAt: getParam('TransactionCompletedDateTime'),
   };

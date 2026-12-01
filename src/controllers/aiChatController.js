@@ -33,6 +33,7 @@ export const postChatMessage = async (req, res) => {
       data: {
         conversationId: result.conversationId,
         message: {
+          _id: result.messageId,
           role: 'model',
           text: result.text,
           toolsUsed: result.toolsUsed,
@@ -126,6 +127,33 @@ export const getConversation = async (req, res) => {
   } catch (err) {
     console.error('[AI Chat] getConversation error:', err.message);
     res.status(500).json({ success: false, message: 'Failed to load conversation.' });
+  }
+};
+
+/** PUT /ai/chat/conversations/:id/messages/:messageId/report */
+export const reportChatMessage = async (req, res) => {
+  const { id, messageId } = req.params;
+  if (!/^[a-f0-9]{24}$/i.test(id) || !/^[a-f0-9]{24}$/i.test(messageId)) {
+    return res.status(400).json({ success: false, message: 'Invalid conversation or message ID.' });
+  }
+
+  try {
+    const shop = req.user.shop._id;
+    const conversation = await Conversation.exists({ _id: id, shop, owner: req.user._id });
+    if (conversation) {
+      const filter = { _id: messageId, conversation: id, shop, kind: 'model_answer' };
+      const result = await Message.updateOne(
+        { ...filter, reportedAt: { $exists: false } },
+        { $set: { reportedAt: new Date(), reportReason: 'offensive_or_unsafe' } },
+      );
+      if (result.modifiedCount || await Message.exists(filter)) {
+        return res.json({ success: true });
+      }
+    }
+    return res.status(404).json({ success: false, message: 'Response not found.' });
+  } catch (err) {
+    console.error('[AI Chat] reportChatMessage error:', err.message);
+    return res.status(500).json({ success: false, message: 'Could not report the response.' });
   }
 };
 

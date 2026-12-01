@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { escapeRegex } from '../utils/escapeRegex.js';
 import MpesaTransaction from '../models/MpesaTransaction.js';
 
 /** Lists M-Pesa transactions for the shop with filtering, search, and pagination. Owner only. */
@@ -18,11 +19,15 @@ export const getPaymentTransactions = async (req, res) => {
       if (endDate) query.createdAt.$lte = new Date(endDate);
     }
 
-    if (search) {
+    if (search !== undefined && (typeof search !== 'string' || search.length > 100)) {
+      return res.status(400).json({ success: false, message: 'Search must be text of up to 100 characters.' });
+    }
+    const searchPattern = escapeRegex(search?.trim() ?? '');
+    if (searchPattern) {
       query.$or = [
-        { phoneNumber: { $regex: search, $options: 'i' } },
-        { mpesaReceiptNumber: { $regex: search, $options: 'i' } },
-        { accountReference: { $regex: search, $options: 'i' } },
+        { phoneNumber: { $regex: searchPattern, $options: 'i' } },
+        { mpesaReceiptNumber: { $regex: searchPattern, $options: 'i' } },
+        { accountReference: { $regex: searchPattern, $options: 'i' } },
       ];
     }
 

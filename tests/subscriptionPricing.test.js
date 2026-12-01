@@ -1,3 +1,4 @@
+import User from '../src/models/User.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -7,9 +8,11 @@ import {
   applyPromotion,
   applyReferralCredit,
   computePrice,
+  resolvePromotion,
   computeSeatAdditionImpact,
 } from '../src/services/subscriptionPricingService.js';
 import Promotion from '../src/models/Promotion.js';
+import SubscriptionPayment from '../src/models/SubscriptionPayment.js';
 
 // Pure pricing math — no DB. Fixtures mirror the seeded defaults.
 
@@ -156,4 +159,48 @@ test('promotion redeemability windows and caps', () => {
   assert.equal(new Promotion({ ...base, endsAt: new Date('2026-07-01') }).isRedeemable(now), false);
   assert.equal(new Promotion({ ...base, maxRedemptions: 5, redemptionCount: 5 }).isRedeemable(now), false);
   assert.equal(new Promotion({ ...base, maxRedemptions: 5, redemptionCount: 4 }).isRedeemable(now), true);
+});
+
+test('automatic promotions choose the largest eligible discount and respect billing cycle and first invoice', async (t) => {
+  const campaign = (title, fields) => new Promotion({
+    title, automatic: true, active: true, discountType: 'fixed', discountValue: 20, ...fields,
+  });
+  const seasonal = campaign('Seasonal', { discountValue: 25 });
+  const monthly = campaign('Monthly', { billingCycles: ['monthly'], discountValue: 40 });
+  const welcome = campaign('Welcome', { firstPaymentOnly: true, discountValue: 60 });
+  const expired = campaign('Expired', { endsAt: new Date(0), discountValue: 90 });
+  t.mock.method(Promotion, 'find', () => ({ sort: async () => [seasonal, monthly, welcome, expired] }));
+  t.mock.method(User, 'findOne', async () => null);
+  const completed = t.mock.method(SubscriptionPayment, 'exists', async () => null);
+
+  const quote = { shopId: 'shop', billingCycle: 'monthly', baseAmount: 100 };
+  assert.equal(await resolvePromotion(quote), welcome);
+  completed.mock.mockImplementation(async () => ({ _id: 'paid' }));
+  assert.equal(await resolvePromotion(quote), monthly);
+  assert.equal(await resolvePromotion({ ...quote, billingCycle: 'yearly' }), seasonal);
+  assert.deepEqual(completed.mock.calls[0].arguments[0], {
+    shop: 'shop', status: 'success', purpose: { $ne: 'seat_addition' },
+  });
+
+  t.mock.method(Promotion, 'findOne', async () => monthly);
+  await assert.rejects(resolvePromotion({ ...quote, code: 'monthly', billingCycle: 'yearly' }), { status: 400 });
+});
+
+test('first payment offers exclude shops whose owner already paid through a Gmail alias', async (t) => {
+  const welcome = new Promotion({
+    title: 'Welcome', automatic: true, active: true, firstPaymentOnly: true,
+    discountType: 'fixed', discountValue: 20,
+  });
+  t.mock.method(Promotion, 'find', () => ({ sort: async () => [welcome] }));
+  t.mock.method(User, 'findOne', async () => ({ email: 'first.last+web@gmail.com' }));
+  t.mock.method(User, 'distinct', async (field, filter) => {
+    assert.equal(field, 'shop');
+    assert.equal(filter.role, 'owner');
+    assert.ok(filter.email.test('firstlast@gmail.com'));
+    assert.ok(!filter.email.test('firstlast@other.example'));
+    return ['previous-shop'];
+  });
+  t.mock.method(SubscriptionPayment, 'exists', async ({ shop }) =>
+    Array.isArray(shop.$in) && shop.$in.includes('previous-shop') ? { _id: 'paid' } : null);
+  assert.equal(await resolvePromotion({ shopId: 'new-shop', billingCycle: 'monthly', baseAmount: 100 }), null);
 });

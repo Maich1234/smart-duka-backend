@@ -3,9 +3,7 @@ import { dispatchBillingEvent } from '../domains/billing/events/dispatch.js';
 
 /**
  * POST /billing-events/dispatch — QStash calls this back for every event
- * emitBillingEvent publishes. Public (no JWT), same class as the M-Pesa and
- * Paystack webhooks — secured entirely by verifying QStash's own signature,
- * since nothing else here identifies the caller. Returns 200 only once every
+ * emitBillingEvent publishes. This public endpoint verifies QStash's signature. Returns 200 only once every
  * handler for the event has actually finished; QStash retries on anything
  * else, which is most of this endpoint's retry logic for free.
  */

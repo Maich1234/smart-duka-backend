@@ -1,5 +1,9 @@
 import mongoose from 'mongoose';
 import User from '../../models/User.js';
+import Conversation from '../../models/Conversation.js';
+import Message from '../../models/Message.js';
+import CreditTransaction from '../../models/CreditTransaction.js';
+import DevicePushToken from '../../models/DevicePushToken.js';
 import Shop from '../../models/Shop.js';
 import Subscription from '../../models/Subscription.js';
 import { revokeAllSessions } from '../../services/refreshTokenService.js';
@@ -10,22 +14,12 @@ import { sendPushToUser } from '../../utils/push.js';
 /** Cooling-off window between requesting closure and the account actually going. */
 export const DELETION_GRACE_DAYS = 14;
 
-/**
- * How long an owner has to act on a staff closure request before it proceeds
- * without them.
- *
- * A staff account's records are the shop's books, so the owner gets a say —
- * but an approval gate an owner can simply ignore is a permanent block on
- * someone deleting their own account, which neither Play policy nor data
- * protection law leaves room for. Silence therefore approves; only an
- * explicit decline stops a request, and the staff member is told when it
- * happens so they can raise it or ask again.
- */
+/** Maximum notice period before a staff request proceeds automatically. */
 export const DELETION_APPROVAL_WINDOW_DAYS = 14;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** Staff closures need owner sign-off; an owner answers to nobody in-shop. */
+/** Staff closures give the shop owner a notice period. */
 const needsOwnerApproval = (user) => user.role === 'staff';
 
 /**
@@ -54,11 +48,8 @@ const needsOwnerApproval = (user) => user.role === 'staff';
  *    closed an app account. This carve-out is stated in the privacy policy,
  *    which is what makes it a lawful retention rather than a silent one.
  *
- * A staff member's request stops one step short of this: it is recorded and
- * sent to the owner for approval (see approveStaffDeletionRequest) rather
- * than scheduled outright, because the records attached to a cashier's
- * account are the shop's books, not personal property. Nothing about the
- * account changes while it waits.
+ * A staff request proceeds after the owner notice period. The owner can
+ * start the cooling-off period early, and the staff member may cancel.
  *
  * Guarded by the account password — an unlocked phone must not be enough.
  */
@@ -100,7 +91,7 @@ export const deleteAccount = async (req, res) => {
         awaitingOwnerApproval: true,
         graceDays: DELETION_GRACE_DAYS,
       },
-      message: 'Your request is already with the shop owner.',
+      message: 'Your closure request is already active.',
     });
   }
 
@@ -140,7 +131,7 @@ export const deleteAccount = async (req, res) => {
         approvalWindowDays: DELETION_APPROVAL_WINDOW_DAYS,
       },
       message:
-        'Your request has been sent to the shop owner. Your account keeps working normally until they approve it.',
+        'Your request has been sent to the shop owner. Your account keeps working normally through the notice period.',
     });
   }
 
@@ -161,7 +152,7 @@ async function notifyOwnerOfDeletionRequest(staffUser) {
 
   await sendPushToUser(owner, {
     title: 'Staff account closure request',
-    body: `${staffUser.name} has asked to close their DuQana account. Open their profile to approve or decline.`,
+    body: `${staffUser.name} has asked to close their DuQana account. Open their profile to review the closure timeline.`,
     data: { type: 'staff_deletion_request', staffId: String(staffUser._id) },
   });
 }
@@ -327,57 +318,6 @@ export const approveStaffDeletionRequest = async (req, res) => {
   });
 };
 
-/**
- * POST /staff/:id/deletion-request/decline — owner refuses the request, which
- * clears it entirely. The staff member is told (with the owner's reason, if
- * given) and is free to ask again; nothing here bars a second request.
- */
-export const declineStaffDeletionRequest = async (req, res) => {
-  const shopId = req.user.shop?._id ?? req.user.shop;
-  const staff = await User.findOne({ _id: req.params.id, shop: shopId, role: 'staff' });
-
-  if (!staff) return res.status(404).json({ success: false, message: 'Staff member not found' });
-  if (!staff.deletionRequestedAt || staff.deletionScheduledAt) {
-    return res.status(400).json({
-      success: false,
-      message: 'There is no pending closure request for this staff member.',
-    });
-  }
-
-  // sendPushToUser runs a {{var}} template pass over the body, so an owner
-  // typing "{{name}}" would otherwise have it substituted. Nothing sensitive
-  // is reachable that way (the vars are the recipient's own name/shop), but
-  // untrusted text should not reach a template engine live.
-  const reason = typeof req.body?.reason === 'string'
-    ? req.body.reason.trim().replace(/\{\{/g, '{ {')
-    : '';
-
-  staff.deletionRequestedAt = null;
-  await staff.save();
-
-  await logAudit({
-    shopId,
-    userId: req.user._id,
-    action: 'auth.account_deletion_declined',
-    entityType: 'User',
-    entityId: staff._id,
-    details: { staffName: staff.name, email: staff.email, reason: reason || undefined },
-    req,
-  }).catch(() => {});
-
-  await sendPushToUser(staff, {
-    title: 'Account closure declined',
-    body: reason
-      ? `Your shop owner declined your account closure request: ${reason}`
-      : 'Your shop owner declined your account closure request. Talk to them if you still want to close it.',
-    data: { type: 'account_deletion_declined' },
-  }).catch(() => {});
-
-  return res.json({
-    success: true,
-    message: `${staff.name}'s closure request has been declined.`,
-  });
-};
 
 /**
  * Destroys every account whose cooling-off window has expired. Driven by the
@@ -403,6 +343,12 @@ export async function purgeScheduledDeletions(now = new Date()) {
             if (!current) { purged = false; return; }
             const staff = await User.find({ shop: shopId, role: 'staff' }).select('_id').session(session);
             cascadedStaffIds = staff.map(s => s._id);
+            await CreditTransaction.updateMany(
+              { shop: shopId }, { $unset: { staff: 1, staffName: 1 } }, { session },
+            );
+            await Message.deleteMany({ shop: shopId }).session(session);
+            await Conversation.deleteMany({ shop: shopId }).session(session);
+            await DevicePushToken.deleteMany({ user: { $in: [user._id, ...cascadedStaffIds] } }, { session });
             await User.deleteMany({ shop: shopId }).session(session);
             await Subscription.deleteOne({ shop: shopId }).session(session);
             await Shop.deleteOne({ _id: shopId }).session(session);
@@ -416,6 +362,10 @@ export async function purgeScheduledDeletions(now = new Date()) {
           mutate: async session => {
             const staff = await User.findOne({ _id: user._id, shop: shopId, role: 'staff', deletionScheduledAt: { $ne: null, $lte: now } }).session(session);
             if (!staff) return { staff: null };
+            await CreditTransaction.updateMany(
+              { shop: shopId, staff: staff._id }, { $unset: { staff: 1, staffName: 1 } }, { session },
+            );
+            await DevicePushToken.deleteMany({ user: staff._id }, { session });
             await staff.deleteOne({ session });
             return { staff };
           },
@@ -481,8 +431,7 @@ export async function remindScheduledDeletions(now = new Date()) {
  *
  * See DELETION_APPROVAL_WINDOW_DAYS: the gate exists so an owner knows a
  * cashier is leaving, not so they can veto someone's right to delete their
- * own account by never opening the app. An explicit decline clears the
- * request, so nothing reaching this point has been answered either way.
+ * own account by never opening the app. Staff can cancel their own request.
  * Runs on the same cron as the purge, and the normal cooling-off window still
  * applies afterwards.
  */
@@ -495,11 +444,17 @@ export async function autoApproveStaleDeletionRequests(now = new Date()) {
     deletionRequestedAt: { $ne: null, $lte: cutoff },
   });
 
+  let autoApproved = 0;
   for (const user of stale) {
-    user.deletionScheduledAt = new Date(now.getTime() + DELETION_GRACE_DAYS * DAY_MS);
-    await user.save().catch((err) => {
-      console.error('[autoApproveStaleDeletionRequests] failed for', String(user._id), err.message);
+    const scheduledFor = new Date(now.getTime() + DELETION_GRACE_DAYS * DAY_MS);
+    const result = await User.updateOne(
+      { _id: user._id, deletionScheduledAt: null, deletionRequestedAt: user.deletionRequestedAt },
+      { $set: { deletionScheduledAt: scheduledFor } },
+    ).catch((error) => {
+      console.error('[autoApproveStaleDeletionRequests] scheduling failed:', error.message);
     });
+    if (!result?.modifiedCount) continue;
+    autoApproved += 1;
 
     await logAudit({
       shopId: user.shop?._id ?? user.shop,
@@ -510,17 +465,17 @@ export async function autoApproveStaleDeletionRequests(now = new Date()) {
       details: {
         email: user.email,
         requestedAt: user.deletionRequestedAt,
-        scheduledFor: user.deletionScheduledAt,
+        scheduledFor,
         reason: `no owner response within ${DELETION_APPROVAL_WINDOW_DAYS} days`,
       },
     }).catch(() => {});
 
     await sendPushToUser(user, {
       title: 'Account closure approved',
-      body: `Your account will close on ${user.deletionScheduledAt.toDateString()}. You can still cancel before then.`,
+      body: `Your account will close on ${scheduledFor.toDateString()}. You can still cancel before then.`,
       data: { type: 'account_deletion_approved' },
     }).catch(() => {});
   }
 
-  return { autoApproved: stale.length };
+  return { autoApproved };
 }

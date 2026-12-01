@@ -289,8 +289,10 @@ export const subscriptionReminders = async (req, res) => {
       for (const owner of owners) {
         await sendPushToUser(owner, {
           title,
-          body,
-          data: { type: 'subscription_reminder', kind: due.kind, actionUrl: SUBSCRIPTION_PAGE_URL },
+          body: due.kind === 'grace'
+            ? `Your ${what} has ended. New transactions will pause when the grace period ends.`
+            : `Your DuQana ${what} is ending soon.`,
+          data: { type: 'subscription_reminder', kind: due.kind },
         });
 
         // Best-effort: push + inbox above already succeeded independently, so a

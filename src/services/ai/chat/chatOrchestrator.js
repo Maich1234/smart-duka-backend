@@ -79,7 +79,7 @@ const persistTurn = async ({ conversation, shopId, priorHistoryLength, chat, too
     if (toolsUsed.length) lastDoc.toolsUsed = toolsUsed;
   }
 
-  if (docs.length) await Message.insertMany(docs);
+  const saved = docs.length ? await Message.insertMany(docs) : [];
 
   await Conversation.updateOne(
     { _id: conversation._id },
@@ -88,6 +88,8 @@ const persistTurn = async ({ conversation, shopId, priorHistoryLength, chat, too
       $inc: { messageCount: 1, nextTurnIndex: docs.length },
     }
   );
+
+  return saved.at(-1)?.kind === 'model_answer' ? String(saved.at(-1)._id) : undefined;
 };
 
 /**
@@ -139,7 +141,7 @@ export const runChatTurn = async ({ shopId, conversation, userText }) => {
     const source = text ? 'gemini' : 'fallback';
     const dedupedTools = [...new Set(toolsUsed)];
 
-    await persistTurn({
+    const messageId = await persistTurn({
       conversation,
       shopId,
       priorHistoryLength: priorHistory.length,
@@ -149,7 +151,7 @@ export const runChatTurn = async ({ shopId, conversation, userText }) => {
       finalText,
     });
 
-    return { conversationId: String(conversation._id), text: finalText, toolsUsed: dedupedTools, source };
+    return { conversationId: String(conversation._id), text: finalText, toolsUsed: dedupedTools, source, messageId };
   } catch (err) {
     // Full stack, not just err.message — this is the only place a failed
     // turn is ever recorded, and a bare message string was useless for

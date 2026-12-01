@@ -29,7 +29,6 @@ import { getAllPermissions } from '../../controllers/permissionController.js';
 import {
   listStaffDeletionRequests,
   approveStaffDeletionRequest,
-  declineStaffDeletionRequest,
 } from '../../controllers/auth/deleteAccount.js';
 import { protect, ownerOnly } from '../../middlewares/auth.js';
 import validate from '../../middlewares/validate.js';
@@ -41,7 +40,6 @@ import {
   updateStaffPermissionsSchema,
   initiateSeatPaymentSchema,
   seatPaymentReconcileSchema,
-  declineStaffDeletionRequestSchema,
 } from '../../validations/staffValidation.js';
 
 const router = express.Router();
@@ -69,11 +67,8 @@ router.get('/:id/sales', getStaffSales);
 router.get('/:id/commission', getStaffCommission);
 router.put('/:id/permissions', validate(updateStaffPermissionsSchema), updateStaffPermissions);
 router.post('/:id/deletion-request/approve', idempotency, approveStaffDeletionRequest);
-router.post(
-  '/:id/deletion-request/decline',
-  idempotency,
-  validate(declineStaffDeletionRequestSchema),
-  declineStaffDeletionRequest,
+router.post('/:id/deletion-request/decline', (_req, res) =>
+  res.status(410).json({ success: false, message: 'Staff closure requests proceed automatically after the notice period.' }),
 );
 
 export default router;

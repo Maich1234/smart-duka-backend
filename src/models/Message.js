@@ -35,9 +35,13 @@ const messageSchema = new mongoose.Schema({
   // preceding tool_call rounds, for the mobile "Based on:" footnote.
   toolsUsed: { type: [String], default: undefined },
   turnIndex: { type: Number, required: true },
+  reportedAt: Date,
+  reportReviewedAt: Date,
+  reportReason: { type: String, enum: ['offensive_or_unsafe'] },
 }, { timestamps: true });
 
 messageSchema.index({ conversation: 1, turnIndex: 1 });
+messageSchema.index({ reportedAt: -1 }, { sparse: true });
 messageSchema.index({ conversation: 1, shop: 1, kind: 1, createdAt: -1 });
 // Serves enforceChatLimits' shop-wide "messages sent today" count, which has
 // no `conversation` to filter on — the index above can't serve that query.

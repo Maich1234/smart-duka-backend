@@ -1,5 +1,8 @@
+import { gmailMailbox, gmailAliasPattern } from '../utils/emailIdentity.js';
 import User from '../models/User.js';
 import Subscription from '../models/Subscription.js';
+import SubscriptionPayment from '../models/SubscriptionPayment.js';
+import Promotion from '../models/Promotion.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -90,6 +93,45 @@ export function applyPromotion(amount, promotion) {
     : Math.round(promotion.discountValue);
   discount = Math.min(discount, amount);
   return { amount: amount - discount, discount };
+}
+
+async function hasCompletedOwnerInvoice(shopId) {
+  const paidInvoice = { status: 'success', purpose: { $ne: 'seat_addition' } };
+  if (await SubscriptionPayment.exists({ shop: shopId, ...paidInvoice })) return true;
+
+  const owner = await User.findOne({ shop: shopId, role: 'owner' }, 'email');
+  const mailbox = owner?.email && gmailMailbox(owner.email);
+  if (!mailbox) return false;
+
+  const relatedShops = await User.distinct('shop', {
+    role: 'owner',
+    shop: { $ne: shopId },
+    email: gmailAliasPattern(mailbox),
+  });
+  return relatedShops.length > 0 &&
+    Boolean(await SubscriptionPayment.exists({ shop: { $in: relatedShops }, ...paidInvoice }));
+}
+
+export async function resolvePromotion({ code, shopId, billingCycle, baseAmount }) {
+  const candidates = code
+    ? [await Promotion.findOne({ code: code.toUpperCase() })]
+    : await Promotion.find({ automatic: true, active: true }).sort({ createdAt: -1, _id: -1 });
+  const now = new Date();
+  const eligible = candidates.filter(promotion => promotion?.isRedeemable(now) &&
+    (!promotion.billingCycles?.length || promotion.billingCycles.includes(billingCycle)));
+
+  const hasCompletedInvoice = eligible.some(promotion => promotion.firstPaymentOnly) &&
+    await hasCompletedOwnerInvoice(shopId);
+  const available = eligible.filter(promotion => !promotion.firstPaymentOnly || !hasCompletedInvoice);
+  if (code && !available.length) {
+    const err = new Error('This promo code is unavailable for this shop or billing cycle.');
+    err.status = 400;
+    throw err;
+  }
+
+  // Keep the newest campaign on ties. One promotion applies per invoice.
+  const discount = promotion => applyPromotion(baseAmount, promotion).discount;
+  return available.reduce((best, promotion) => !best || discount(promotion) > discount(best) ? promotion : best, null);
 }
 
 /**
@@ -212,30 +254,11 @@ export function deriveAccess(subscription, gracePeriodDays = 3, now = new Date()
   return { state: 'locked', daysLeft: 0, graceDaysLeft: 0, expiresAt, cancelled };
 }
 
-/**
- * Whether `role` may still record a transaction for this shop right now, and
- * (for a staff account still inside its extra window) how many days of that
- * runway are left.
- *
- * This is requirePaidShop's own staff-grace math, pulled out here so the live
- * 403 check and the value handed to the client (getMySubscription's
- * `access.canTransact`, read by the till before it completes an offline-first
- * sale) can never drift apart — a client that is offline for the entire owner
- * grace window plus `staffGraceExtraDays` has no other way to learn its true
- * cutoff moved.
- */
-export function canTransact(access, { subscription, platform, role }) {
-  if (access.state !== 'locked') return { allowed: true, staffGraceDaysLeft: null };
-  if (role !== 'staff' || !access.expiresAt) return { allowed: false, staffGraceDaysLeft: null };
-
-  const staffGraceEnd = new Date(
-    new Date(access.expiresAt).getTime()
-    + (platform.gracePeriodDays + (subscription?.graceExtensionDays ?? 0) + platform.staffGraceExtraDays) * DAY_MS,
-  );
-  const allowed = new Date() <= staffGraceEnd;
-  return { allowed, staffGraceDaysLeft: allowed ? Math.ceil((staffGraceEnd - new Date()) / DAY_MS) : null };
+/** Transaction access ends at the paid or trial deadline, for every role. */
+export function canTransact(access, { now = new Date() } = {}) {
+  const deadline = access.expiresAt ? new Date(access.expiresAt).getTime() : NaN;
+  return { allowed: Number.isFinite(deadline) && now.getTime() < deadline };
 }
-
 const ACCESS_ALLOWED_FOR_INSIGHTS = ['trialing', 'active', 'grace'];
 
 /**

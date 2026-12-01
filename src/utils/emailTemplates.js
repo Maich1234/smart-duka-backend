@@ -9,7 +9,7 @@
 // clients, so the brand mark is styled text, never a hero image that would
 // render as a broken icon for most recipients.
 
-// Official brand-mark colors (constants/BRAND in components/brand/DukanaMark.tsx
+// Official brand-mark colors (constants/BRAND in components/brand/DuQanaMark.tsx
 // in the mobile repo) — the logo's own palette, not the lighter in-app UI teal,
 // since this is outward-facing brand identity rather than app chrome.
 const BRAND = {
