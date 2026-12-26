@@ -1,22 +1,15 @@
 import { GoogleGenAI } from '@google/genai';
 
-// Model resolution is a fallback chain rather than a single string.
-//
-// A bare '-latest' alias is convenient but unpinned: Google can swap what it
-// resolves to at any time, changing cost, latency, and tool-calling behaviour
-// in production with no deploy on our side. A bare dated ID is the opposite
-// problem — 'gemini-2.5-flash' 404s as "no longer available to new users" on
-// freshly created API keys even though the discovery API still lists it, so a
-// hard pin can brick AI for a new deployment.
-//
-// So: try the pinned version first, fall back to the alias if the pin isn't
-// available to this key. Set GEMINI_MODEL to force one specific model and skip
-// the chain entirely (the chain still applies if that model 404s).
-const MODEL_CHAIN = [
-  process.env.GEMINI_MODEL,
-  process.env.GEMINI_MODEL_PINNED || 'gemini-2.5-flash',
-  'gemini-flash-latest',
-].filter(Boolean);
+// Pin stable model IDs so cost, latency, and tool behavior change with a deploy.
+// GEMINI_MODEL is tried first when set. Unavailable models fall through.
+const MODEL_CHAIN = [...new Set([
+  process.env.GEMINI_MODEL?.trim(),
+  process.env.GEMINI_MODEL_PINNED?.trim() || 'gemini-4-neon',
+  'gemini-4-hydrogen',
+].filter(Boolean))];
+
+export const thinkingConfigFor = (model) =>
+  model.startsWith('gemini-4-') ? { thinkingConfig: { thinkingLevel: 'LOW' } } : {};
 
 // Which entry in the chain this process settled on. Resolved lazily on the
 // first 404 and reused thereafter, so we pay the fallback cost at most once
@@ -77,7 +70,7 @@ export const getActiveModel = () => resolvedModel ?? MODEL_CHAIN[0];
 export const generateText = async (prompt) => {
   const ai = getClient();
   const response = await withResolvedModel((model) =>
-    ai.models.generateContent({ model, contents: prompt }));
+    ai.models.generateContent({ model, contents: prompt, config: thinkingConfigFor(model) }));
   return response.text;
 };
 

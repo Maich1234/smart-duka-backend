@@ -5,7 +5,8 @@ const PRODUCT_TYPES = ['standard', 'variable', 'weighted', 'refillable', 'servic
 
 const bundleItemSchema = Joi.object({
   product: Joi.string().required(),
-  quantity: Joi.number().positive().required(),
+  // Matches the Product.bundleItems quantity floor (min: 0.001).
+  quantity: Joi.number().min(0.001).required(),
 });
 
 // Shared by the product-level config and the per-variant override. `basePrice`
@@ -35,19 +36,19 @@ const variantSchema = Joi.object({
   sellingPrice: Joi.number().min(0).required(),
   // Optional at this layer because a staff client omits it for variants it was
   // never shown; the controller restores the stored value before this reaches
-  // Mongoose, where the field is still required.
+  // Mongoose, where the field is still required (or rejects a missing new cost).
   costPrice: Joi.number().min(0),
   quantity: Joi.number().min(0).default(0),
   sku: Joi.string().trim().allow(''),
   barcode: Joi.string().trim().allow(''),
-  lowStockAlert: Joi.number().min(0).default(5),
+  lowStockAlert: Joi.number().integer().min(0).default(5),
   commission: commissionSchema.optional(),
 });
 
 const promotionSchema = Joi.object({
-  label: Joi.string().trim().allow(''),
-  buyQty: Joi.number().integer().min(1).required(),
-  freeQty: Joi.number().integer().min(1).required(),
+  label: Joi.string().trim().max(80).allow(''),
+  buyQty: Joi.number().integer().min(1).max(1000).required(),
+  freeQty: Joi.number().integer().min(1).max(1000).required(),
   isActive: Joi.boolean().default(true),
 });
 
@@ -61,8 +62,13 @@ export const createProductSchema = Joi.object({
   sellingPrice: Joi.number().when('productType', { is: 'configurable', then: Joi.number().min(0), otherwise: Joi.number().positive() }).required(),
   costPrice: Joi.number().when('productType', { is: Joi.valid('service', 'configurable', 'bundle'), then: Joi.number().min(0), otherwise: Joi.number().positive() }).required(),
   quantity: Joi.number().min(0).default(0),
-  lowStockAlert: Joi.number().min(0).default(5),
-  trackInventory: Joi.boolean().default(true),
+  lowStockAlert: Joi.number().integer().min(0).default(5),
+  trackInventory: Joi.boolean()
+    .when('productType', {
+      is: Joi.valid('service', 'bundle', 'configurable'),
+      then: Joi.boolean().default(false),
+      otherwise: Joi.boolean().default(true),
+    }),
   unitOfMeasure: Joi.string().valid(...VALID_UNITS).default('unit'),
   minPrice: Joi.number().min(0)
     .when('productType', { is: 'variable', then: Joi.optional(), otherwise: Joi.forbidden() }),
@@ -81,6 +87,8 @@ export const createProductSchema = Joi.object({
     .when('productType', { is: 'configurable', then: Joi.required(), otherwise: Joi.forbidden() }),
   promotions: Joi.array().items(promotionSchema)
     .when('productType', { is: Joi.valid('bundle', 'configurable'), then: Joi.forbidden(), otherwise: Joi.optional() }),
+  // Accepted for client compatibility; inert and stripped by the controller.
+  confirmRemoveVariants: Joi.boolean().optional(),
 }).unknown(false);
 
 export const updateProductSchema = Joi.object({
@@ -90,10 +98,15 @@ export const updateProductSchema = Joi.object({
   sku: Joi.string().trim().allow(''),
   barcode: Joi.string().trim().allow(''),
   productType: Joi.string().valid(...PRODUCT_TYPES),
-  sellingPrice: Joi.number().positive(),
-  costPrice: Joi.number().positive(),
-  quantity: Joi.number().min(0),
-  lowStockAlert: Joi.number().min(0),
+  // Partial updates are validated against the effective merged product type in
+  // the controller; create-only positive constraints used to reject valid edits
+  // to 0-base configurables / 0-cost services and are aligned here.
+  sellingPrice: Joi.number().min(0),
+  costPrice: Joi.number().min(0),
+  // Negative stock is a valid stored state (sales may take stock below zero);
+  // product edits must be able to preserve/correct it.
+  quantity: Joi.number(),
+  lowStockAlert: Joi.number().integer().min(0),
   trackInventory: Joi.boolean(),
   unitOfMeasure: Joi.string().valid(...VALID_UNITS),
   minPrice: Joi.number().min(0),
@@ -101,11 +114,18 @@ export const updateProductSchema = Joi.object({
   allowPriceOverride: Joi.boolean(),
   commission: commissionSchema,
   creditEligible: Joi.boolean(),
-  bundleItems: Joi.array().items(bundleItemSchema).min(1),
-  variants: Joi.array().items(variantSchema.fork('quantity', () => Joi.number().min(0))).min(1),
+  // min(0) lets a type switch explicitly clear stale type-specific fields;
+  // the controller enforces non-empty requirements for the effective type.
+  bundleItems: Joi.array().items(bundleItemSchema).min(0),
+  variants: Joi.array().items(variantSchema.fork('quantity', () => Joi.number())).min(0),
   promotions: Joi.array().items(promotionSchema),
+  // Explicit confirmation when a type switch would remove stored variants.
+  confirmRemoveVariants: Joi.boolean().optional(),
 }).unknown(false);
 
 export const updateStockSchema = Joi.object({
-  quantity: Joi.number().min(0).required(),
+  // Negative stored stock is valid (oversold); a manual true-up from negative
+  // can legitimately still land below zero.
+  quantity: Joi.number().required(),
+  variantId: Joi.string().optional(),
 }).unknown(false);

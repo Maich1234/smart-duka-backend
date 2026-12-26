@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import Sale from '../models/Sale.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -84,7 +85,7 @@ export const getSalesTrendSeries = async (shopId, { period = 'daily', now = new 
   const rangeEnd = buckets[buckets.length - 1].end;
   const shop = new mongoose.Types.ObjectId(String(shopId));
 
-  const dayMatch = { shop, status: { $nin: ['voided', 'refunded'] }, createdAt: { $gte: rangeStart, $lt: rangeEnd } };
+  const dayMatch = { shop, status: { $nin: ['voided', 'refunded'] }, createdAt: { $gte: rangeStart, $lt: rangeEnd }, ...confirmedPaymentMatch };
   const boundaries = [...buckets.map((b) => b.start), rangeEnd];
 
   const [bucketAgg, costAgg] = await Promise.all([

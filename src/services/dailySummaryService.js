@@ -6,29 +6,34 @@ import Shift from '../models/Shift.js';
 import MpesaTransaction from '../models/MpesaTransaction.js';
 import AuditLog from '../models/AuditLog.js';
 import DailySummary from '../models/DailySummary.js';
+import Shop from '../models/Shop.js';
+import Purchase from '../models/Purchase.js';
 import { generateDailyInsights } from './intelligence/insightEngine.js';
-import { inventoryValuationStages } from './inventoryValuationService.js';
+import { summarizeInventory } from './stockStateService.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
+import { countryTimeZone, isValidTimeZone, dayWindowFor } from '../utils/timezones.js';
 
 const SLOW_MOVER_WINDOW_DAYS = 7;
 const TRAILING_INSIGHT_DAYS = 7;
-
-/** [startOfDay, endOfDay) for a YYYY-MM-DD string (UTC, matching the other crons). */
-const dayWindow = (dateStr) => {
-  const start = new Date(`${dateStr}T00:00:00.000Z`);
-  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
-  return { start, end };
-};
 
 const REVENUE_STATUSES = ['completed', 'refund_pending'];
 
 /**
  * Compiles (and upserts) the end-of-day business summary for a shop.
+ * The business day is a shop-local calendar day in the shop's timezone (or
+ * the explicit timezone passed by the caller), converted to UTC bounds.
  * Idempotent per (shop, date) — safe to re-run to refresh today's numbers.
  */
-export const generateDailySummary = async (shopId, dateStr) => {
+export const generateDailySummary = async (shopId, dateStr, options = {}) => {
   const shop = new mongoose.Types.ObjectId(String(shopId));
-  const { start, end } = dayWindow(dateStr);
-  const dayMatch = { shop, createdAt: { $gte: start, $lt: end } };
+  const shopInfo = await Shop.findById(shop)
+    .select('negativeStockAlertsEnabled country')
+    .lean();
+  const timeZone = isValidTimeZone(options.timeZone)
+    ? options.timeZone
+    : countryTimeZone(shopInfo?.country);
+  const { start, end } = dayWindowFor(dateStr, timeZone);
+  const dayMatch = { shop, createdAt: { $gte: start, $lt: end }, ...confirmedPaymentMatch };
 
   const [
     methodAgg,
@@ -39,13 +44,13 @@ export const generateDailySummary = async (shopId, dateStr) => {
     expenseAgg,
     shiftsClosed,
     shiftsOpen,
-    lowStockCount,
-    stockAgg,
+    productDocs,
     adjustmentAgg,
     mpesaAgg,
     soldRecently,
     trailingSummaries,
     customLineAgg,
+    purchaseAgg,
   ] = await Promise.all([
     // Revenue + transaction counts per payment method
     Sale.aggregate([
@@ -122,11 +127,9 @@ export const generateDailySummary = async (shopId, dateStr) => {
     ]),
     Shift.find({ shop, status: 'closed', endedAt: { $gte: start, $lt: end } }).select('summary').lean(),
     Shift.countDocuments({ shop, status: 'active', startedAt: { $lt: end } }),
-    Product.countDocuments({ shop, isActive: { $ne: false }, $expr: { $lte: ['$quantity', '$lowStockAlert'] } }),
-    // Shared with the Business Overview screen so the two can never disagree
-    // on what the shelves are worth — and, unlike the inline expression this
-    // replaces, it counts variant stock (see inventoryValuationService).
-    Product.aggregate([{ $match: { shop } }, ...inventoryValuationStages]),
+    // Shared stock-state definitions are used by dashboard, inventory stats and
+    // reports so configurable/bundle/untracked products classify identically.
+    Product.find({ shop }).lean(),
     AuditLog.countDocuments({ shopId: shop, action: 'inventory.stock_adjusted', createdAt: { $gte: start, $lt: end } }),
     MpesaTransaction.aggregate([
       { $match: { shop, status: 'success', createdAt: { $gte: start, $lt: end } } },
@@ -161,7 +164,13 @@ export const generateDailySummary = async (shopId, dateStr) => {
       { $match: { 'items.productId': null } },
       { $group: { _id: null, total: { $sum: '$items.subtotal' } } },
     ]),
+    // Purchasing activity recorded for the business day (cancelled excluded).
+    Purchase.aggregate([
+      { $match: { shop, createdAt: { $gte: start, $lt: end }, status: { $ne: 'cancelled' } } },
+      { $group: { _id: null, count: { $sum: 1 }, total: { $sum: '$grandTotal' } } },
+    ]),
   ]);
+  const shopAlertConfig = shopInfo;
 
   const byMethod = { cash: { count: 0, total: 0 }, mpesa: { count: 0, total: 0 }, card: { count: 0, total: 0 } };
   let revenue = 0;
@@ -185,17 +194,19 @@ export const generateDailySummary = async (shopId, dateStr) => {
     revenue: i.revenue,
   }));
 
+  const overview = summarizeInventory(productDocs);
   const soldIds = new Set(soldRecently.map((s) => String(s._id)));
-  const slowMoverDocs = await Product.find({
-    shop,
-    isActive: { $ne: false },
-    quantity: { $gt: 0 },
-    _id: { $nin: [...soldIds].map((id) => new mongoose.Types.ObjectId(id)) },
-  })
-    .sort({ quantity: -1 })
-    .limit(5)
-    .select('name quantity')
-    .lean();
+  const slowMovers = overview.items
+    .filter((item) => item.tracked && item.productType !== 'bundle'
+      && item.quantity > 0 && !soldIds.has(String(item._id)))
+    .sort((a, b) => b.quantity - a.quantity)
+    .slice(0, 5)
+    .map((item) => ({
+      productId: item._id,
+      name: item.name,
+      quantity: item.quantity,
+      stock: item.quantity,
+    }));
 
   const shiftDiscrepancy = shiftsClosed.reduce((sum, s) => sum + (s.summary?.cashDiscrepancy ?? 0), 0);
 
@@ -222,18 +233,33 @@ export const generateDailySummary = async (shopId, dateStr) => {
       unclosed: shiftsOpen,
     },
     inventory: {
-      lowStockCount,
+      lowStockCount: overview.lowStockCount,
+      lowOnlyCount: overview.lowOnlyCount,
+      outOfStockCount: overview.outOfStockCount,
+      negativeStockCount: overview.negativeStockCount,
+      negativeStockItems: overview.negativeStockItems.map((item) => ({
+        productId: item._id,
+        name: item.name,
+        quantity: item.quantity,
+        status: item.status,
+      })),
+      negativeStockAlertsEnabled: shopAlertConfig?.negativeStockAlertsEnabled !== false,
       adjustments: adjustmentAgg,
-      stockValue: stockAgg[0]?.stockAtCost ?? 0,
+      stockValue: overview.stockAtCost,
     },
     bestSellers,
-    slowMovers: slowMoverDocs.map((p) => ({ productId: p._id, name: p.name, quantity: 0, stock: p.quantity })),
+    slowMovers,
     staffPerformance: staffAgg.map((s) => ({ staffId: s._id, name: s.name, salesCount: s.salesCount, revenue: s.revenue })),
     mpesaReconciliation: {
       salesTotal: byMethod.mpesa.total,
       confirmedTotal: mpesaConfirmed,
       delta: Math.round((byMethod.mpesa.total - mpesaConfirmed) * 100) / 100,
     },
+    purchasing: {
+      count: purchaseAgg?.[0]?.count ?? 0,
+      totalAmount: Math.round((purchaseAgg?.[0]?.total ?? 0) * 100) / 100,
+    },
+    timezone: timeZone,
     generatedAt: new Date(),
   };
   doc.insights = generateDailyInsights(doc, trailingSummaries);
@@ -243,9 +269,23 @@ export const generateDailySummary = async (shopId, dateStr) => {
   // and both AI chat tools that read this function (get_daily_summary,
   // get_business_snapshot) pass it straight into a Gemini function response
   // and then into Message.parts (Mixed) for persistence — plain data only.
-  return DailySummary.findOneAndUpdate(
+  const upsert = () => DailySummary.findOneAndUpdate(
     { shop, date: dateStr },
     { $set: doc },
     { new: true, upsert: true, setDefaultsOnInsert: true }
   ).lean();
+
+  try {
+    return await upsert();
+  } catch (err) {
+    // Two first-time readers/cron runs can race the unique (shop, date) upsert:
+    // the loser gets E11000 even though the winner's document is now there.
+    // Retry once as a plain update; a second failure is a real error.
+    if (err?.code !== 11000) throw err;
+    return DailySummary.findOneAndUpdate(
+      { shop, date: dateStr },
+      { $set: doc },
+      { new: true }
+    ).lean();
+  }
 };

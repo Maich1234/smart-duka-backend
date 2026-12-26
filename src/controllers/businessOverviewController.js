@@ -1,4 +1,4 @@
-import Product from '../models/Product.js';
+import { getInventoryOverview } from '../services/stockStateService.js';
 import {
   resolveOverviewRange,
   getCapitalPosition,
@@ -45,14 +45,14 @@ export const getBusinessOverview = async (req, res) => {
   const today = resolveOverviewRange({ period: 'today' });
   const month = resolveOverviewRange({ period: 'month' });
 
-  const [capital, todaySales, monthSales, monthProducts, lowStockCount, monthCustomLineRevenue] = await Promise.all([
+  const [capital, todaySales, monthSales, monthProducts, inventoryOverview, monthCustomLineRevenue] = await Promise.all([
     getCapitalPosition(shopId),
     getSalesSummary(shopId, { ...today, includeSeries: false }),
     getSalesSummary(shopId, month),
     // Page 1 of nothing: only the highlights and totals are read here. The
     // full ranked list belongs to the Products tab and is fetched there.
     getProductPerformance(shopId, { ...month, sort: 'most_sold', page: 1, limit: 1 }),
-    Product.countDocuments({ shop: shopId, $expr: { $lte: ['$quantity', '$lowStockAlert'] } }),
+    getInventoryOverview(shopId),
     // monthProducts.totals.grossProfit excludes custom-line revenue (see
     // getCustomLineRevenue's doc comment); monthSales.total does not — so
     // this is added back in below, or the month's headline grossProfit would
@@ -64,7 +64,12 @@ export const getBusinessOverview = async (req, res) => {
     success: true,
     data: {
       capital,
-      inventory: { ...capital.inventory, lowStockCount },
+      inventory: {
+        ...capital.inventory,
+        lowStockCount: inventoryOverview.lowStockCount,
+        outOfStockCount: inventoryOverview.outOfStockCount,
+        negativeStockCount: inventoryOverview.negativeStockCount,
+      },
       today: { total: todaySales.total, transactions: todaySales.transactions },
       month: {
         ...rangeMeta(month),

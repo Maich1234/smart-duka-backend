@@ -2,6 +2,7 @@ import Sale from '../models/Sale.js';
 import Expense from '../models/Expense.js';
 import AuditLog from '../models/AuditLog.js';
 import Shift from '../models/Shift.js';
+import { isConfirmedPayment } from '../utils/paymentAccounting.js';
 
 /** The staff member's current open shift, or null. */
 export const getActiveShift = (staffId) =>
@@ -53,6 +54,10 @@ export const computeShiftSummary = ({
       continue;
     }
 
+    // An unverified M-Pesa receipt remains in the audit trail, but it is not
+    // confirmed money and must not enter shift revenue or sales counts.
+    if (!isConfirmedPayment(sale)) continue;
+
     // Refunded sales took payment first, so they still count toward what the
     // drawer/telco received — the refund is then subtracted separately.
     salesCount += 1;
@@ -61,7 +66,7 @@ export const computeShiftSummary = ({
       discounts += item.discountAmount || 0;
     }
     const key = sale.paymentMethod;
-    if (key) {
+    if (key && isConfirmedPayment(sale)) {
       byMethod[key] ??= { count: 0, total: 0, label: sale.paymentMethodLabel };
       byMethod[key].count += 1;
       byMethod[key].total += sale.totalAmount;
@@ -106,7 +111,7 @@ export const computeShiftSummary = ({
 /** Fetches everything linked to a shift and runs the reconciliation. */
 export const buildShiftSummary = async (shift, { closingCount, endedAt } = {}) => {
   const [sales, cashExpenses, stockAdjustments] = await Promise.all([
-    Sale.find({ shift: shift._id }).select('totalAmount paymentMethod status items.discountAmount refund.amount refund.method').lean(),
+    Sale.find({ shift: shift._id }).select('totalAmount paymentMethod paymentMethodLabel mpesaVerificationStatus status items.discountAmount refund.amount refund.method').lean(),
     Expense.find({ shift: shift._id }).select('amount').lean(),
     AuditLog.countDocuments({ shopId: shift.shop, action: 'inventory.stock_adjusted', 'details.shiftId': String(shift._id) }),
   ]);

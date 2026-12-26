@@ -1,6 +1,6 @@
 import Conversation from '../../../models/Conversation.js';
 import Message from '../../../models/Message.js';
-import { createChatSession, withResolvedModel } from '../geminiClient.js';
+import { createChatSession, thinkingConfigFor, withResolvedModel } from '../geminiClient.js';
 import { buildChatConfig, forcedFinalConfig, FORCED_FINAL_INSTRUCTION, FALLBACK_MESSAGE } from './chatPromptBuilder.js';
 import { toolExecutors } from './toolExecutors.js';
 
@@ -103,7 +103,6 @@ const persistTurn = async ({ conversation, shopId, priorHistoryLength, chat, too
  */
 export const runChatTurn = async ({ shopId, conversation, userText }) => {
   try {
-    const baseConfig = buildChatConfig();
     const priorHistory = await loadReplayableHistory(conversation._id, shopId);
     // The first send doubles as the model-availability probe. A pinned model
     // can 404 with "no longer available to new users", and only
@@ -112,9 +111,10 @@ export const runChatTurn = async ({ shopId, conversation, userText }) => {
     // turn died in the catch below as a generic FALLBACK_MESSAGE. The session
     // is rebuilt per candidate because it carries the model id, which costs
     // nothing: chats.create() is synchronous and does no network I/O.
-    const { chat, response: firstResponse } = await withResolvedModel(async (model) => {
+    const { chat, response: firstResponse, baseConfig } = await withResolvedModel(async (model) => {
+      const baseConfig = { ...buildChatConfig(), ...thinkingConfigFor(model) };
       const session = createChatSession({ model, config: baseConfig, history: priorHistory });
-      return { chat: session, response: await session.sendMessage({ message: userText, ...(/price|pricing|below cost|zero price|loss|bei|hasara/i.test(userText) ? { config: { ...baseConfig, toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['get_price_health'] } } } } : {}) }) };
+      return { chat: session, baseConfig, response: await session.sendMessage({ message: userText, ...(/price|pricing|below cost|zero price|loss|bei|hasara/i.test(userText) ? { config: { ...baseConfig, toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['get_price_health'] } } } } : {}) }) };
     });
 
     const toolsUsed = [];

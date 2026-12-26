@@ -23,8 +23,8 @@ test('splits totals and counts by payment method', () => {
     openingFloat: 0,
     sales: [
       sale({ totalAmount: 100, paymentMethod: 'cash' }),
-      sale({ totalAmount: 250, paymentMethod: 'mpesa' }),
-      sale({ totalAmount: 250, paymentMethod: 'mpesa' }),
+      sale({ totalAmount: 250, paymentMethod: 'mpesa', mpesaVerificationStatus: 'verified' }),
+      sale({ totalAmount: 250, paymentMethod: 'mpesa', mpesaVerificationStatus: 'verified' }),
       sale({ totalAmount: 400, paymentMethod: 'card' }),
     ],
   });
@@ -34,6 +34,22 @@ test('splits totals and counts by payment method', () => {
   assert.deepEqual(s.byMethod.mpesa, { count: 2, total: 500 });
   assert.deepEqual(s.byMethod.card, { count: 1, total: 400 });
   // Only cash lands in the drawer.
+  assert.equal(s.expectedCash, 100);
+});
+
+test('unverified M-Pesa receipts stay out of shift revenue and counts', () => {
+  const s = computeShiftSummary({
+    openingFloat: 0,
+    sales: [
+      sale({ totalAmount: 250, paymentMethod: 'mpesa', mpesaVerificationStatus: 'unverified' }),
+      sale({ totalAmount: 100, paymentMethod: 'cash' }),
+    ],
+  });
+
+  assert.equal(s.salesCount, 1);
+  assert.equal(s.grossSales, 100);
+  assert.deepEqual(s.byMethod.mpesa, { count: 0, total: 0 });
+  assert.deepEqual(s.byMethod.cash, { count: 1, total: 100 });
   assert.equal(s.expectedCash, 100);
 });
 
@@ -77,6 +93,7 @@ test('m-pesa refund does not touch the cash drawer', () => {
       sale({
         totalAmount: 500,
         paymentMethod: 'mpesa',
+        mpesaVerificationStatus: 'verified',
         status: 'refunded',
         refund: { amount: 500, method: 'mpesa' },
       }),

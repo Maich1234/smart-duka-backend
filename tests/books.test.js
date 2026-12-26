@@ -90,7 +90,7 @@ test('cashbook: running balance, and a refund lands on its completion date', asy
   mockFind(Sale, [
     { invoiceNumber: 'INV-1', totalAmount: 1000, paymentMethod: 'cash', createdAt: d(1), status: 'completed' },
     {
-      invoiceNumber: 'INV-2', totalAmount: 400, paymentMethod: 'mpesa', createdAt: d(2), status: 'refunded',
+      invoiceNumber: 'INV-2', totalAmount: 400, paymentMethod: 'mpesa', mpesaVerificationStatus: 'verified', createdAt: d(2), status: 'refunded',
       refund: { amount: 400, method: 'mpesa', completedAt: d(5), reason: 'Wrong size' },
     },
   ]);
@@ -128,7 +128,7 @@ test('cashbook: a refund completed outside the period is not counted in it', asy
 test('cashbook: splits by payment method', async () => {
   mockFind(Sale, [
     { invoiceNumber: 'A', totalAmount: 100, paymentMethod: 'cash', createdAt: d(1), status: 'completed' },
-    { invoiceNumber: 'B', totalAmount: 250, paymentMethod: 'mpesa', createdAt: d(2), status: 'completed' },
+    { invoiceNumber: 'B', totalAmount: 250, paymentMethod: 'mpesa', mpesaVerificationStatus: 'verified', createdAt: d(2), status: 'completed' },
     { invoiceNumber: 'C', totalAmount: 70, paymentMethod: 'airtel_money', createdAt: d(3), status: 'completed' },
   ]);
   mockFind(Expense, []);
@@ -211,6 +211,29 @@ test('sales register: voided and refunded rows show but do not count', async () 
   assert.equal(doc.totals.sales, 2);
   assert.equal(rows.find((r) => r.invoice === 'B').amount, '', 'voided shows blank, not zero');
   assert.equal(rows.find((r) => r.invoice === 'B').status, 'Voided');
+});
+
+test('sales register: unverified M-Pesa rows stay visible but do not count', async () => {
+  mockFind(Sale, [
+    {
+      invoiceNumber: 'PENDING-1',
+      totalAmount: 250,
+      paymentMethod: 'mpesa',
+      mpesaVerificationStatus: 'unverified',
+      createdAt: d(5),
+      status: 'completed',
+      items: [{ quantity: 1 }],
+    },
+    { invoiceNumber: 'CASH-1', totalAmount: 100, paymentMethod: 'cash', createdAt: d(5), status: 'completed', items: [{ quantity: 1 }] },
+  ]);
+
+  const doc = await buildSalesRegister({ shop: SHOP, ownerName: 'Jane', ...PERIOD });
+  const rows = rowsOf(doc);
+
+  assert.equal(doc.totals.amount, 100);
+  assert.equal(doc.totals.sales, 1);
+  assert.equal(rows.find((r) => r.invoice === 'PENDING-1').amount, '');
+  assert.equal(rows.find((r) => r.invoice === 'PENDING-1').status, 'M-Pesa verification pending');
 });
 
 test('expense register: groups by category, largest first', async () => {

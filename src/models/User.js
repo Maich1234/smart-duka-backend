@@ -59,6 +59,14 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  // Monotonic version of this staff member's effective access. Incremented
+  // whenever permissions, active status or commission eligibility change so
+  // devices can cheaply detect stale cached access and re-sync.
+  accessVersion: {
+    type: Number,
+    default: 1,
+    min: 0,
+  },
   fcmTokens: {
     type: [String],
     default: [],
@@ -94,6 +102,12 @@ const userSchema = new mongoose.Schema({
   // stated completion date; a recovery window is expressly allowed.)
   deletionScheduledAt: { type: Date, default: null, index: true },
   deletionRequestedAt: { type: Date, default: null },
+  // Personal notification preferences. Staff can mute push for optional
+  // events only; they cannot override owner-disabled events, subscribe to
+  // unauthorized data, or mute mandatory security alerts (validated server-side).
+  notificationPreferences: {
+    mutedEventKeys: { type: [String], default: undefined },
+  },
 }, {
   timestamps: true,
   toJSON: { virtuals: true },

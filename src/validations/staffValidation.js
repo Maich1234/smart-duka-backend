@@ -37,6 +37,9 @@ export const updateStaffSchema = Joi.object({
   isActive: Joi.boolean(),
   permissions: Joi.array().items(Joi.string().valid(...PERMISSION_VALUES)),
   commissionEligible: Joi.boolean(),
+  // Optional optimistic-concurrency guard for permission edits: when present,
+  // the update is refused if the staff member's access version moved on.
+  expectedAccessVersion: Joi.number().integer().min(0),
 }).unknown(false);
 
 export const resetPasswordSchema = Joi.object({

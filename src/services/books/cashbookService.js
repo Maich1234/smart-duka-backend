@@ -2,6 +2,7 @@ import Sale from '../../models/Sale.js';
 import Expense from '../../models/Expense.js';
 import Purchase from '../../models/Purchase.js';
 import { buildBookDocument, money, periodBounds } from './bookDocument.js';
+import { isConfirmedPayment } from '../../utils/paymentAccounting.js';
 
 /**
  * The Cashbook — chronological money in and money out with a running balance,
@@ -59,7 +60,7 @@ export async function buildCashbook({ shop, ownerName, from, to }) {
       status: { $in: ['completed', 'refund_pending', 'refunded'] },
       createdAt: { $gte: start, $lte: end },
     })
-      .select('invoiceNumber totalAmount paymentMethod paymentMethodLabel createdAt status refund')
+      .select('invoiceNumber totalAmount paymentMethod paymentMethodLabel mpesaVerificationStatus createdAt status refund')
       .sort({ createdAt: 1 })
       .lean(),
     Expense.find({ shop: shopId, date: { $gte: start, $lte: end } })
@@ -81,6 +82,7 @@ export async function buildCashbook({ shop, ownerName, from, to }) {
   const movements = [];
 
   for (const sale of sales) {
+    if (!isConfirmedPayment(sale)) continue;
     // A sale that was later fully refunded still brought money in on its own
     // day; the refund below takes it out again on the day it completed.
     movements.push({

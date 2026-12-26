@@ -1,4 +1,5 @@
 import Product from '../models/Product.js';
+import { productTracksInventory } from '../utils/trackInventory.js';
 
 /**
  * Puts back the stock a sale deducted — shared by sale voiding, cash refunds,
@@ -52,11 +53,11 @@ export async function restoreSaleStock(sale, session) {
       // snapshot doesn't record component quantities.
       for (const bundleItem of product.bundleItems || []) {
         const component = await getProduct(bundleItem.product);
-        if (component?.trackInventory) {
+        if (component && productTracksInventory(component)) {
           component.quantity += bundleItem.quantity * item.quantity;
         }
       }
-    } else if (product.trackInventory) {
+    } else if (productTracksInventory(product)) {
       product.quantity += item.quantity;
     }
   }

@@ -20,6 +20,26 @@ const notificationLogSchema = new mongoose.Schema({
     type: Date,
     default: Date.now,
   },
+  // Daily summary run state. Legacy rows predate these fields and are treated
+  // as sent (completed) at read time.
+  status: {
+    type: String,
+    enum: ['sent', 'pending', 'failed'],
+    default: 'sent',
+  },
+  attempts: {
+    type: Number,
+    default: 1,
+    min: 1,
+  },
+  lastAttemptAt: {
+    type: Date,
+    default: null,
+  },
+  lastError: {
+    type: String,
+    default: null,
+  },
 }, {
   timestamps: false,
 });

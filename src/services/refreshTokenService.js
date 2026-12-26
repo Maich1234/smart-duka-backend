@@ -21,6 +21,8 @@ const INTENTIONAL_REVOCATION_REASONS = new Set([
   'password_change',
   'contact_change',
   'account_deleted',
+  'staff_deactivated',
+  'staff_removed',
 ]);
 
 /** Issues a new refresh token for a user. Returns the RAW token (only time it exists in plaintext). */

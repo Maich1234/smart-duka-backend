@@ -91,10 +91,15 @@ export async function notifySecurityEvent(user, eventKey, { detail, req, email, 
   }
 
   if (!skipPush) {
+    const accessChanged = eventKey === 'permissions_updated' || eventKey === 'staff_account_updated';
     await sendPushToUser(user, {
       title: copy.title,
       body: detail ? `${copy.body} ${detail}` : copy.body,
-      data: { type: 'security_alert', event: eventKey },
+      data: {
+        type: 'security_alert',
+        event: eventKey,
+        ...(accessChanged && user?.accessVersion != null ? { accessVersion: user.accessVersion } : {}),
+      },
     }).catch((err) => console.error('[securityAlerts] push failed', eventKey, err.message));
   }
 

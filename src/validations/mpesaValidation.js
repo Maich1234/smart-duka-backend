@@ -10,6 +10,17 @@ export const initiateSTKPushSchema = Joi.object({
   }),
   amount: Joi.number().positive().max(300000).required(),
   accountReference: Joi.string().trim().max(12).optional(),
+  paymentIntentFingerprint: Joi.string().trim().max(2048).optional(),
+  paymentIntent: Joi.object({
+    type: Joi.string().valid('pos', 'quotation').required(),
+    items: Joi.array().items(Joi.object({
+      productId: Joi.string().required(),
+      quantity: Joi.number().positive().required(),
+      unitPrice: Joi.number().positive().optional(),
+      variantId: Joi.string().optional(),
+    }).unknown(false)).min(1).when('type', { is: 'pos', then: Joi.required(), otherwise: Joi.forbidden() }),
+    quotationId: Joi.string().hex().length(24).when('type', { is: 'quotation', then: Joi.required(), otherwise: Joi.forbidden() }),
+  }).required(),
 }).unknown(false);
 
 export const verifyReceiptSchema = Joi.object({

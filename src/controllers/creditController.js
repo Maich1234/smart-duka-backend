@@ -31,6 +31,7 @@ import {
   reverseRepayment,
   summariseAccount,
 } from '../services/creditService.js';
+import { permissionDenied } from '../utils/permissionResponses.js';
 
 /**
  * The Credit section: the shop's debt book, repayments, corrections, and the
@@ -65,7 +66,7 @@ const handleRejection = (error, res) => {
  */
 export const getCreditOverview = async (req, res) => {
   if (!canViewAllCredit(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -141,7 +142,7 @@ export const getCreditTransactions = async (req, res) => {
   const user = req.user;
   const isOwnScope = !canViewAllCredit(user);
   if (isOwnScope && !user.permissions?.includes('view_own_credit') && !canRecordCreditPayment(user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = user.shop._id;
@@ -197,7 +198,7 @@ export const getCreditTransactions = async (req, res) => {
  */
 export const recordCreditPayment = async (req, res) => {
   if (!canRecordCreditPayment(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop;

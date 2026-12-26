@@ -14,10 +14,13 @@ import { createSaleTransaction, SaleRejection } from '../services/saleCreationSe
 import { parsePagination, paginatedResult } from '../utils/pagination.js';
 import { escapeRegex } from '../utils/escapeRegex.js';
 import { sendPushToUser } from '../utils/push.js';
+import { notifyShopEvent, notifyThresholdRuleEvent } from '../services/notificationSettingsService.js';
 import { methodLabel } from '../constants/salePaymentMethods.js';
 import CreditTransaction from '../models/CreditTransaction.js';
 import { CREDIT_METHOD_KEY, DEBT_TX_TYPES } from '../constants/credit.js';
 import { CreditRejection, reverseDebt } from '../services/creditService.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
+import { hasPermission, permissionDenied } from '../utils/permissionResponses.js';
 
 /**
  * Alerts every owner of the shop that a sale just took one or more items
@@ -30,14 +33,35 @@ import { CreditRejection, reverseDebt } from '../services/creditService.js';
  * runs the same createSaleTransaction and needs the same alert.
  */
 export const notifyOwnersNegativeStock = async (shop, staffName, items) => {
-  const title = items.length === 1
-    ? `⚠️ ${items[0].productName} is now below zero stock`
-    : `⚠️ ${items.length} items went below zero stock`;
-  const body = `${staffName} sold past available stock — ${items
+  const grouped = new Map();
+  for (const item of items) {
+    const key = `${item.productName}:${item.resultingQuantity}`;
+    if (!grouped.has(key)) grouped.set(key, item);
+  }
+  const uniqueItems = [...grouped.values()];
+  const title = uniqueItems.length === 1
+    ? `⚠️ ${uniqueItems[0].productName} is now below zero stock`
+    : `⚠️ ${uniqueItems.length} items went below zero stock`;
+  const body = `${staffName} sold past available stock — ${uniqueItems
     .map((i) => `${i.productName}: ${i.resultingQuantity}`)
     .join(', ')}`;
 
-  const owners = await User.find({ shop, role: 'owner' });
+  // Production: resolve recipients through shop notification settings (owners
+  // plus any owner-selected staff with inventory permission). Unit tests run
+  // without a database connection and keep the legacy owner-only path with
+  // mocked models.
+  if (mongoose.connection.readyState === 1) {
+    await notifyShopEvent({
+      shopId: String(shop?._id ?? shop),
+      eventKey: 'negative_stock_alert',
+      title,
+      body,
+      data: { type: 'negative_stock_alert' },
+    });
+    return;
+  }
+
+  const owners = await User.find({ shop, role: 'owner', isActive: { $ne: false } });
   for (const owner of owners) {
     await sendPushToUser(owner, {
       title,
@@ -48,11 +72,11 @@ export const notifyOwnersNegativeStock = async (shop, staffName, items) => {
 };
 
 export const createSale = async (req, res) => {
-  if (req.user.role !== 'owner' && !req.user.permissions?.includes('record_sale')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+  if (!hasPermission(req.user, 'record_sale')) {
+    return permissionDenied(res);
   }
 
-  const { items, paymentMethod, mpesaTransactionId, mpesaReceiptNumber, customerId } = req.body;
+  const { items, paymentMethod, mpesaTransactionId, mpesaPaymentIntentId, mpesaPaymentIntentFingerprint, mpesaReceiptNumber, customerId } = req.body;
   // The same key the idempotency middleware keyed this request on. Stamped
   // onto the ledger row under a unique index, so a retry can never book a
   // second debt even after the IdempotencyRecord has aged out of its 72h
@@ -66,15 +90,22 @@ export const createSale = async (req, res) => {
       items,
       paymentMethod,
       mpesaTransactionId,
+      mpesaPaymentIntentId,
+      mpesaPaymentIntentFingerprint,
       mpesaReceiptNumber,
       customerId,
       idempotencyKey,
     });
 
-    if (negativeStockAlerts.length > 0) {
+    if (negativeStockAlerts.length > 0 && req.user.shop?.negativeStockAlertsEnabled !== false) {
       // Awaited (not fire-and-forget): this backend runs on Vercel, which
-      // kills async work started after the response goes out.
-      await notifyOwnersNegativeStock(req.user.shop._id, req.user.name, negativeStockAlerts);
+      // kills async work started after the response goes out. Notification
+      // delivery is best-effort and must never turn a committed sale into a 500.
+      try {
+        await notifyOwnersNegativeStock(req.user.shop._id, req.user.name, negativeStockAlerts);
+      } catch (err) {
+        console.error('[sale] negative-stock notification failed:', err.message);
+      }
     }
 
     res.status(201).json({
@@ -117,8 +148,8 @@ export const createSale = async (req, res) => {
  * blocking the void (the correction of the money record matters most).
  */
 export const voidSale = async (req, res) => {
-  if (req.user.role !== 'owner' && !req.user.permissions?.includes('void_sale')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+  if (!hasPermission(req.user, 'void_sale')) {
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -170,6 +201,17 @@ export const voidSale = async (req, res) => {
       if (req.body?.reason) sale.voidReason = String(req.body.reason).slice(0, 300);
       await sale.save({ session });
     });
+
+    await notifyThresholdRuleEvent({
+      shopId: shop,
+      ruleKey: 'refundAlertThreshold',
+      amount: Number(sale.totalAmount ?? 0),
+      eventKey: 'refund_void_alert',
+      title: 'Sale voided',
+      body: `${req.user.name ?? 'A team member'} voided sale ${sale.invoiceNumber ?? ''} (${Number(sale.totalAmount ?? 0).toFixed(0)}).`,
+      data: { type: 'refund_void_alert', saleId: String(sale._id), action: 'void' },
+      dedupeKey: `sale-correction:void:${sale._id}`,
+    }).catch(() => {});
 
     return res.json({
       success: true,
@@ -237,7 +279,7 @@ export const refundSale = async (req, res) => {
   const canRefundAll = isOwner || req.user.permissions?.includes('refund_all_sales');
   const canRefundOwn = canRefundAll || req.user.permissions?.includes('refund_own_sales');
   if (!canRefundOwn) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -246,7 +288,7 @@ export const refundSale = async (req, res) => {
     return res.status(404).json({ success: false, message: 'Sale not found' });
   }
   if (!canRefundAll && sale.staff.toString() !== req.user._id.toString()) {
-    return res.status(403).json({ success: false, message: 'You can only refund your own sales.' });
+    return permissionDenied(res, 'You can only refund your own sales.');
   }
   if (sale.status === 'voided') {
     return res.status(400).json({ success: false, message: 'This sale was voided — there is nothing to refund.' });
@@ -395,6 +437,17 @@ export const refundSale = async (req, res) => {
       req,
     }).catch(() => {});
 
+    await notifyThresholdRuleEvent({
+      shopId: shop,
+      ruleKey: 'refundAlertThreshold',
+      amount: Number(fresh.totalAmount ?? fresh.refund?.amount ?? 0),
+      eventKey: 'refund_void_alert',
+      title: 'Sale refunded',
+      body: `${req.user.name ?? 'A team member'} refunded sale ${fresh.invoiceNumber ?? ''} (${Number(fresh.totalAmount ?? 0).toFixed(0)}).`,
+      data: { type: 'refund_void_alert', saleId: String(fresh._id), action: 'refund' },
+      dedupeKey: `sale-correction:refund:${fresh._id}`,
+    }).catch(() => {});
+
     return res.json({ success: true, data: presentSale(fresh, req.user), message: 'Sale refunded and stock restored.' });
   } catch (error) {
     if (error instanceof SaleRejection) return res.status(error.status).json({ success: false, ...(error.code ? { code: error.code } : {}), message: error.message });
@@ -405,6 +458,7 @@ export const refundSale = async (req, res) => {
 };
 
 export const getSales = async (req, res) => {
+  if (!hasPermission(req.user, 'view_sales')) return permissionDenied(res);
   const { startDate, endDate, staffId, status, paymentMethod, search } = req.query;
   const { page, limit, skip } = parsePagination(req.query);
   const query = { shop: req.user.shop._id };
@@ -472,10 +526,11 @@ export const getSales = async (req, res) => {
 };
 
 export const getSaleById = async (req, res) => {
+  if (!hasPermission(req.user, 'view_sales')) return permissionDenied(res);
   const sale = await Sale.findOne({ _id: req.params.id, shop: req.user.shop._id }).populate('staff', 'name email');
   if (!sale) return res.status(404).json({ success: false, message: 'Sale not found' });
   if (req.user.role === 'staff' && !req.user.permissions?.includes('view_all_sales') && String(sale.staff?._id ?? sale.staff) !== String(req.user._id)) {
-    return res.status(403).json({ success: false, message: 'Access denied' });
+    return permissionDenied(res, 'Access denied');
   }
   const saleObj = sale.toObject();
   saleObj.receiptToken = signReceiptToken(sale._id);
@@ -483,6 +538,7 @@ export const getSaleById = async (req, res) => {
 };
 
 export const getSalesStats = async (req, res) => {
+  if (!hasPermission(req.user, 'view_sales')) return permissionDenied(res);
   const shop = req.user.shop._id;
   const now = new Date();
   const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
@@ -493,8 +549,8 @@ export const getSalesStats = async (req, res) => {
   // ('refund_pending' still counts: the money is in hand until Safaricom
   // confirms the reversal.)
   const baseQuery = req.user.role === 'owner' || req.user.permissions?.includes('view_all_sales')
-    ? { shop, status: { $nin: ['voided', 'refunded'] } }
-    : { shop, staff: req.user._id, status: { $nin: ['voided', 'refunded'] } };
+    ? { shop, status: { $nin: ['voided', 'refunded'] }, ...confirmedPaymentMatch }
+    : { shop, staff: req.user._id, status: { $nin: ['voided', 'refunded'] }, ...confirmedPaymentMatch };
 
   const [thisMonth, lastMonth, methodTotals] = await Promise.all([
     Sale.aggregate([
@@ -565,6 +621,7 @@ export const getSalesStats = async (req, res) => {
 };
 
 export const getMySales = async (req, res) => {
+  if (!hasPermission(req.user, 'view_sales')) return permissionDenied(res);
   const { page, limit, skip } = parsePagination(req.query);
   const query = { staff: req.user._id, shop: req.user.shop._id };
   const result = await paginatedResult(

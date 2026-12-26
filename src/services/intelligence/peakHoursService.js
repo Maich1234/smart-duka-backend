@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import Sale from '../../models/Sale.js';
+import { confirmedPaymentMatch } from '../../utils/paymentAccounting.js';
 
 // Every other date-bucketing in this codebase (dayWindow, buildBuckets,
 // salesAnomalyService) buckets in UTC. This is the first to bucket in
@@ -42,7 +43,7 @@ const maxBy = (arr, key) => arr.reduce((a, b) => (b[key] > a[key] ? b : a));
 export const getPeakHoursAnalytics = async (shopId, { windowDays = 30 } = {}) => {
   const since = new Date(Date.now() - windowDays * 24 * 60 * 60 * 1000);
   const shop = new mongoose.Types.ObjectId(String(shopId));
-  const match = { shop, status: { $nin: ['voided', 'refunded'] }, createdAt: { $gte: since } };
+  const match = { shop, status: { $nin: ['voided', 'refunded'] }, createdAt: { $gte: since }, ...confirmedPaymentMatch };
 
   const [byHour, byWeekday] = await Promise.all([
     Sale.aggregate([

@@ -6,12 +6,15 @@ import { parsePagination, paginatedResult } from '../utils/pagination.js';
 import { escapeRegex } from '../utils/escapeRegex.js';
 import { signQuotationToken } from '../utils/quotationToken.js';
 import { createSaleTransaction, SaleRejection } from '../services/saleCreationService.js';
+import { canonicalizeQuotationIntent } from '../services/paymentIntentService.js';
 import { CreditRejection, canMakeCreditSale } from '../services/creditService.js';
 import { CREDIT_METHOD_KEY } from '../constants/credit.js';
 import { notifyOwnersNegativeStock } from './saleController.js';
 import { renderQuotationPdf } from '../services/quotationPdfService.js';
 import { sendEmail } from '../utils/email.js';
 import { PUBLIC_WEB_URL } from '../utils/publicWebUrl.js';
+import { permissionDenied } from '../utils/permissionResponses.js';
+import { roundLineTotal, sumRoundedLineTotals } from '../utils/moneyRounding.js';
 
 /**
  * Drafting and managing quotations.
@@ -21,8 +24,6 @@ import { PUBLIC_WEB_URL } from '../utils/publicWebUrl.js';
  * task's convert endpoint, not here) is what actually moves stock/money, so
  * it also counts as "may see the list" here even though it can't create one.
  */
-
-const round2 = (n) => Math.round(n * 100) / 100;
 
 const canManageQuotations = (user) =>
   user.role === 'owner' || !!user.permissions?.includes('create_quotation');
@@ -34,64 +35,87 @@ const canConvertQuotation = (user) =>
   user.role === 'owner' || !!user.permissions?.includes('convert_quotation_to_sale');
 
 /**
- * Resolves a catalog line's unit price exactly the way resolveSaleLine
+ * Resolves a catalog line's unit price/name exactly the way resolveSaleLine
  * (pricingEngine.js) will resolve it at conversion time, so a quotation can
  * never be drafted in a price state that resolves differently — or fails
  * outright — once it's converted to a sale.
  *
- *  - `variable`: honours a client-sent price, bounded by minPrice/maxPrice,
- *    same as resolveSaleLine's `variable` case.
- *  - `service`: honours a client-sent price only when the product has
- *    allowPriceOverride enabled, same as resolveSaleLine's `service` case.
- *  - every other type (`standard`, `weighted`, `refillable`, `bundle`,
- *    `configurable`): always the catalog `sellingPrice` — resolveSaleLine
- *    ignores a requested price for these too, so a client-sent one here is
- *    silently ignored rather than trusted.
+ *  - `variable`: honours a client-sent price, bounded by minPrice/maxPrice.
+ *  - `service`: honours a client-sent price only when allowPriceOverride is on.
+ *  - `configurable`: requires a known variant and prices from that variant's
+ *    authoritative sellingPrice (ignores any client-sent price).
+ *  - `standard`, `weighted`, `refillable`, `bundle`: catalog `sellingPrice`;
+ *    a client-sent price is ignored.
  */
-function resolveCatalogUnitPrice(product, item) {
+function resolveCatalogLine(product, item) {
   const productType = product.productType || 'standard';
+  const quoteError = (message) => {
+    const err = new Error(message);
+    err.status = 400;
+    return err;
+  };
+
+  if (item.variantId && productType !== 'configurable') {
+    throw quoteError(`Variant selection only applies to configurable products (${product.name})`);
+  }
+
+  if (productType === 'configurable') {
+    if (!item.variantId) {
+      throw quoteError(`Select a variant for ${product.name}`);
+    }
+    const variant = (product.variants ?? []).find((v) => String(v._id) === String(item.variantId));
+    if (!variant) {
+      throw quoteError(`Variant not found for ${product.name}`);
+    }
+    if (variant.isActive === false) {
+      throw quoteError(`Variant ${variant.name} for ${product.name} is not available`);
+    }
+    const unitPrice = Number(variant.sellingPrice);
+    if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+      throw quoteError(`Variant ${variant.name} for ${product.name} does not have a valid price`);
+    }
+    return {
+      unitPrice,
+      variantId: variant._id,
+      variantName: variant.name,
+      name: `${product.name} (${variant.name})`,
+    };
+  }
 
   if (productType === 'variable') {
     const unitPrice = item.unitPrice ?? product.sellingPrice;
     if (!(unitPrice > 0)) {
-      const err = new Error(`Price for ${product.name} must be greater than 0`);
-      err.status = 400;
-      throw err;
+      throw quoteError(`Price for ${product.name} must be greater than 0`);
     }
     if (product.minPrice != null && unitPrice < product.minPrice) {
-      const err = new Error(`Price for ${product.name} cannot be below ${product.minPrice}`);
-      err.status = 400;
-      throw err;
+      throw quoteError(`Price for ${product.name} cannot be below ${product.minPrice}`);
     }
     if (product.maxPrice != null && unitPrice > product.maxPrice) {
-      const err = new Error(`Price for ${product.name} cannot exceed ${product.maxPrice}`);
-      err.status = 400;
-      throw err;
+      throw quoteError(`Price for ${product.name} cannot exceed ${product.maxPrice}`);
     }
-    return unitPrice;
+    return { unitPrice, name: product.name };
   }
 
   if (productType === 'service') {
     const unitPrice = (product.allowPriceOverride && item.unitPrice != null) ? item.unitPrice : product.sellingPrice;
     if (!(unitPrice > 0)) {
-      const err = new Error(`Price for ${product.name} must be greater than 0`);
-      err.status = 400;
-      throw err;
+      throw quoteError(`Price for ${product.name} must be greater than 0`);
     }
-    return unitPrice;
+    return { unitPrice, name: product.name };
   }
 
-  return product.sellingPrice;
+  return { unitPrice: product.sellingPrice, name: product.name };
 }
 
 /**
  * Resolves the client's item list into priced lines + a subtotal.
  *
  * For a catalog line (has productId), the unit price comes from
- * resolveCatalogUnitPrice, never straight from the client — see its doc
- * comment for exactly how each product type is handled. A custom line (no
- * productId) has no catalog price to fall back on, so its client-sent
- * unitPrice is used as-is.
+ * resolveCatalogLine, never straight from the client — see its doc comment
+ * for how each product type is handled. A custom line (no productId) has no
+ * catalog price to fall back on, so its client-sent unitPrice is used as-is.
+ * PD-05: each line is round2(quantity × unitPrice), and the document subtotal/
+ * total is the sum of those rounded line totals.
  */
 async function resolveQuotationItems(shop, items) {
   const productIds = [...new Set(items.filter((i) => i.productId).map((i) => String(i.productId)))];
@@ -100,7 +124,6 @@ async function resolveQuotationItems(shop, items) {
     : [];
   const productMap = new Map(products.map((p) => [String(p._id), p]));
 
-  let subtotal = 0;
   const resolved = items.map((item) => {
     if (item.productId) {
       const product = productMap.get(String(item.productId));
@@ -109,30 +132,30 @@ async function resolveQuotationItems(shop, items) {
         err.status = 400;
         throw err;
       }
-      const unitPrice = resolveCatalogUnitPrice(product, item);
-      const subtotalLine = round2(unitPrice * item.quantity);
-      subtotal += subtotalLine;
+      const resolvedLine = resolveCatalogLine(product, item);
+      const { unitPrice } = resolvedLine;
       return {
         productId: product._id,
-        name: product.name,
+        ...(resolvedLine.variantId ? { variantId: resolvedLine.variantId, variantName: resolvedLine.variantName } : {}),
+        name: resolvedLine.name,
         description: item.description || '',
         quantity: item.quantity,
         unitPrice,
-        subtotal: subtotalLine,
+        // PD-05 approved line rounding: round2(quantity × unitPrice).
+        subtotal: roundLineTotal(item.quantity, unitPrice),
       };
     }
-    const subtotalLine = round2(item.unitPrice * item.quantity);
-    subtotal += subtotalLine;
     return {
       name: item.name,
       description: item.description || '',
       quantity: item.quantity,
       unitPrice: item.unitPrice,
-      subtotal: subtotalLine,
+      subtotal: roundLineTotal(item.quantity, item.unitPrice),
     };
   });
 
-  return { resolved, subtotal: round2(subtotal) };
+  const subtotal = sumRoundedLineTotals(resolved.map((line) => line.subtotal));
+  return { resolved, subtotal };
 }
 
 function present(quotation) {
@@ -161,7 +184,7 @@ export const toPdfData = (quotation, shop, shareToken = signQuotationToken(quota
 
 export const createQuotation = async (req, res) => {
   if (!canManageQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -208,7 +231,7 @@ export const createQuotation = async (req, res) => {
 
 export const getQuotations = async (req, res) => {
   if (!canViewQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -233,7 +256,7 @@ export const getQuotations = async (req, res) => {
 
 export const getQuotationById = async (req, res) => {
   if (!canViewQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -249,7 +272,7 @@ export const getQuotationById = async (req, res) => {
  */
 export const getQuotationPdf = async (req, res) => {
   if (!canViewQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const quotation = await Quotation.findOne({ _id: req.params.id, shop: req.user.shop._id });
@@ -293,7 +316,7 @@ const buildQuotationEmail = (quotation, shop, publicLink) => {
  */
 export const sendQuotationEmail = async (req, res) => {
   if (!canManageQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const quotation = await Quotation.findOne({ _id: req.params.id, shop: req.user.shop._id });
@@ -328,7 +351,7 @@ export const sendQuotationEmail = async (req, res) => {
 
 export const updateQuotation = async (req, res) => {
   if (!canManageQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -370,7 +393,7 @@ export const updateQuotation = async (req, res) => {
 
 export const declineQuotation = async (req, res) => {
   if (!canManageQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
   const quotation = await Quotation.findOneAndUpdate(
     { _id: req.params.id, shop: req.user.shop._id, status: 'draft' },
@@ -385,7 +408,7 @@ export const declineQuotation = async (req, res) => {
 
 export const deleteQuotation = async (req, res) => {
   if (!canManageQuotations(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
   const quotation = await Quotation.findOne({ _id: req.params.id, shop: req.user.shop._id });
   if (!quotation) return res.status(404).json({ success: false, message: 'Quotation not found' });
@@ -407,11 +430,11 @@ export const deleteQuotation = async (req, res) => {
  */
 export const convertQuotation = async (req, res) => {
   if (!canConvertQuotation(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
-  const { paymentMethod, mpesaTransactionId, mpesaReceiptNumber } = req.body;
+  const { paymentMethod, mpesaTransactionId, mpesaPaymentIntentId, mpesaPaymentIntentFingerprint, mpesaReceiptNumber } = req.body;
   const idempotencyKey = req.headers['x-idempotency-key'] ?? req.headers['idempotency-key'] ?? null;
 
   const quotation = await Quotation.findOne({ _id: req.params.id, shop });
@@ -437,6 +460,7 @@ export const convertQuotation = async (req, res) => {
 
   const items = quotation.items.map((i) => ({
     productId: i.productId || undefined,
+    ...(i.variantId ? { variantId: i.variantId } : {}),
     name: i.name,
     quantity: i.quantity,
     unitPrice: i.unitPrice,
@@ -448,6 +472,12 @@ export const convertQuotation = async (req, res) => {
       items,
       paymentMethod,
       mpesaTransactionId,
+      mpesaPaymentIntentId,
+      mpesaPaymentIntentFingerprint,
+      paymentIntentExpectedFingerprint: mpesaTransactionId || mpesaPaymentIntentId
+        ? canonicalizeQuotationIntent({ shop, quotation }).fingerprint
+        : undefined,
+      expectedQuotationTotal: quotation.total,
       mpesaReceiptNumber,
       customerId: String(quotation.customer),
       idempotencyKey,
@@ -469,8 +499,12 @@ export const convertQuotation = async (req, res) => {
       },
     });
 
-    if (negativeStockAlerts.length > 0) {
-      await notifyOwnersNegativeStock(shop, req.user.name, negativeStockAlerts);
+    if (negativeStockAlerts.length > 0 && req.user.shop?.negativeStockAlertsEnabled !== false) {
+      try {
+        await notifyOwnersNegativeStock(shop, req.user.name, negativeStockAlerts);
+      } catch (err) {
+        console.error('[quotation] negative-stock notification failed:', err.message);
+      }
     }
 
     res.status(201).json({
@@ -482,7 +516,11 @@ export const convertQuotation = async (req, res) => {
     });
   } catch (error) {
     if (error instanceof SaleRejection) {
-      return res.status(error.status).json({ success: false, message: error.message });
+      return res.status(error.status).json({
+        success: false,
+        ...(error.code ? { code: error.code } : {}),
+        message: error.message,
+      });
     }
     if (error instanceof CreditRejection) {
       return res.status(error.status).json({

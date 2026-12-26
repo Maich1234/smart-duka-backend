@@ -1,4 +1,5 @@
 import Sale from '../models/Sale.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
 
 // Voided/refunded sales are corrections — excluded the same way every other
 // revenue aggregate in this codebase excludes them (see getSalesStats/getSalesReport).
@@ -10,7 +11,7 @@ const REVENUE_STATUSES = { $nin: ['voided', 'refunded'] };
  * earnings and for an owner viewing any staff member's earnings.
  */
 export const getCommissionSummary = async (shop, staffId, { startDate, endDate } = {}) => {
-  const match = { shop, staff: staffId, status: REVENUE_STATUSES };
+  const match = { shop, staff: staffId, status: REVENUE_STATUSES, ...confirmedPaymentMatch };
   if (startDate || endDate) {
     match.createdAt = {};
     if (startDate) match.createdAt.$gte = new Date(startDate);

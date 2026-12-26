@@ -10,13 +10,32 @@ import B2CTransaction from '../models/B2CTransaction.js';
 import { notifyCommissionPayoutResult } from '../services/adminNotifyService.js';
 import User from '../models/User.js';
 import { sendPushToUser } from '../utils/push.js';
+import { notifyShopEvent, notifyThresholdRuleEvent } from '../services/notificationSettingsService.js';
+import Quotation from '../models/Quotation.js';
+import { canonicalizePosIntent, canonicalizeQuotationIntent, normalizePhoneForIntent, normalizeReferenceForIntent, sameMinorAmount, paymentIntentExpiry } from '../services/paymentIntentService.js';
+import { previewSaleTotal } from '../services/salePreviewService.js';
 
 export const notifyOwnersPaymentReceived = async (transaction) => {
-  const owners = await User.find({ shop: transaction.shop, role: 'owner', isActive: true });
   const amount = Number(transaction.amount).toLocaleString('en-KE', {
     minimumFractionDigits: 0,
     maximumFractionDigits: 2,
   });
+  if (mongoose.connection.readyState === 1) {
+    await notifyShopEvent({
+      shopId: transaction.shop,
+      eventKey: 'payment_received',
+      title: 'M-Pesa payment received',
+      body: `KES ${amount} received. Receipt ${transaction.mpesaReceiptNumber}.`,
+      data: {
+        type: 'payment_received',
+        transactionId: String(transaction._id),
+        receipt: transaction.mpesaReceiptNumber,
+      },
+      dedupeKey: `mpesa-payment:${transaction._id}`,
+    });
+    return;
+  }
+  const owners = await User.find({ shop: transaction.shop, role: 'owner', isActive: true });
   for (const owner of owners) {
     await sendPushToUser(owner, {
       title: 'M-Pesa payment received',
@@ -52,7 +71,7 @@ function validateMpesaConfig(mpesa) {
 export const initiatePayment = async (req, res) => {
   try {
     const shopId = req.user.shop._id ?? req.user.shop;
-    const { phoneNumber, amount, accountReference } = req.body;
+    const { phoneNumber, amount, accountReference, paymentIntent } = req.body;
     // The payment modal sends Idempotency-Key; the shared axios layer sends
     // X-Idempotency-Key on every mutation. Accept either so a retry through
     // either path never fires a second STK push at the customer.
@@ -62,10 +81,55 @@ export const initiatePayment = async (req, res) => {
       return res.status(400).json({ success: false, code: 'IDEMPOTENCY_KEY_REQUIRED', message: 'A unique payment request key is required. Refresh checkout and try again.' });
     }
 
-    // ── 1. Idempotency check — return cached result for duplicate requests ──
+    let canonicalIntent;
+    try {
+      if (paymentIntent.type === 'pos') {
+        canonicalIntent = await canonicalizePosIntent({ shop: shopId, items: paymentIntent.items });
+      } else {
+        const quotation = await Quotation.findOne({ _id: paymentIntent.quotationId, shop: shopId, status: 'draft' });
+        if (!quotation) return res.status(400).json({ success: false, code: 'PAYMENT_INTENT_QUOTATION_INVALID', message: 'The quotation is no longer available for payment.' });
+        const preview = await previewSaleTotal({
+          shop: shopId,
+          items: quotation.items.map((item) => ({
+            productId: item.productId || undefined,
+            ...(item.variantId ? { variantId: item.variantId } : {}),
+            name: item.name,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+          })),
+        });
+        if (!sameMinorAmount(preview.total, quotation.total)) {
+          return res.status(400).json({
+            success: false,
+            code: 'QUOTATION_TOTAL_CHANGED',
+            message: 'This quotation total no longer matches current prices or promotions. Update the quotation before taking payment.',
+          });
+        }
+        canonicalIntent = canonicalizeQuotationIntent({ shop: shopId, quotation });
+      }
+    } catch (error) {
+      return res.status(400).json({ success: false, code: 'PAYMENT_INTENT_INVALID', message: error.message });
+    }
+    if (!sameMinorAmount(canonicalIntent.amount, amount)) {
+      return res.status(400).json({ success: false, code: 'PAYMENT_AMOUNT_MISMATCH', message: 'The payment amount does not match the intended sale.' });
+    }
+    if (req.body.paymentIntentFingerprint && req.body.paymentIntentFingerprint !== canonicalIntent.fingerprint) {
+      return res.status(400).json({ success: false, code: 'PAYMENT_INTENT_FINGERPRINT_MISMATCH', message: 'The supplied payment intent fingerprint is not valid for this basket.' });
+    }
+
+    // ── 1. Idempotency check — return cached result only for an identical intent ──
     if (idempotencyKey) {
       const existing = await MpesaTransaction.findOne({ shop: shopId, idempotencyKey });
       if (existing) {
+        const sameIntent = existing.requestedBy?.toString() === req.user._id.toString()
+          && sameMinorAmount(existing.amount, amount)
+          && normalizePhoneForIntent(existing.phoneNumber) === normalizePhoneForIntent(phoneNumber)
+          && normalizeReferenceForIntent(existing.accountReference) === normalizeReferenceForIntent(accountReference)
+          && existing.paymentIntentId === idempotencyKey
+          && existing.paymentIntentFingerprint === canonicalIntent.fingerprint;
+        if (!sameIntent) {
+          return res.status(409).json({ success: false, code: 'IDEMPOTENCY_PARAMETER_MISMATCH', message: 'This payment request key is already bound to different payment details.' });
+        }
         if (existing.status === 'initiating') {
           return res.status(202).json({ success: true, idempotent: true, data: { transactionId: existing._id, status: 'initiating' }, message: 'Payment request is being processed. Do not send another request.' });
         }
@@ -145,6 +209,10 @@ export const initiatePayment = async (req, res) => {
         requestedBy: req.user._id,
         idempotencyKey,
         status: 'initiating',
+        paymentIntentId: idempotencyKey,
+        paymentIntentFingerprint: canonicalIntent.fingerprint,
+        paymentIntentVersion: canonicalIntent.version,
+        paymentIntentExpiresAt: paymentIntentExpiry(),
       });
     } catch (err) {
       if (err.code !== 11000) throw err;
@@ -291,7 +359,7 @@ export const handleCallback = async (req, res) => {
     if (parsed.success && (
       !receipt ||
       !Number.isFinite(Number(parsed.amount)) ||
-      Number(parsed.amount) !== Math.ceil(transaction.amount)
+      !sameMinorAmount(parsed.amount, transaction.amount)
     )) {
       console.warn('[M-Pesa Callback] Success amount or receipt mismatch');
       return accepted();
@@ -319,7 +387,10 @@ export const handleCallback = async (req, res) => {
       { new: true },
     );
     if (!updated) return accepted();
-    if (updated.status === 'success') await notifyPaymentReceivedBestEffort(updated);
+    if (updated.status === 'success') {
+      await reconcileUnverifiedReceiptSale(updated);
+      await notifyPaymentReceivedBestEffort(updated);
+    }
 
     logAudit({
       shopId: updated.shop,
@@ -369,7 +440,7 @@ export const handleReversalResult = async (req, res) => {
         const sale = await Sale.findOne({ ...lookup, status: 'refund_pending' }).session(session);
         if (!sale || !reversalMatches(sale, parsed)) return;
         // A supplied amount must match the amount actually sent to Daraja.
-        if (parsed.success && parsed.amount != null && Number(parsed.amount) !== Math.ceil(sale.refund.amount)) return;
+        if (parsed.success && parsed.amount != null && !sameMinorAmount(parsed.amount, sale.refund.amount)) return;
         if (parsed.success) {
           await restoreSaleStock(sale, session);
           sale.status = 'refunded';
@@ -395,6 +466,18 @@ export const handleReversalResult = async (req, res) => {
       entityType: 'Sale', entityId: settled._id,
       details: { resultCode: parsed.resultCode, resultDesc: parsed.resultDesc, reversalTransactionId: parsed.transactionId },
     }).catch(() => {});
+    if (parsed.success) {
+      await notifyThresholdRuleEvent({
+        shopId: settled.shop,
+        ruleKey: 'refundAlertThreshold',
+        amount: Number(settled.refund?.amount ?? settled.totalAmount ?? 0),
+        eventKey: 'refund_void_alert',
+        title: 'M-Pesa refund completed',
+        body: `Sale ${settled.invoiceNumber ?? ''} was refunded via M-Pesa reversal (${Number(settled.refund?.amount ?? settled.totalAmount ?? 0).toFixed(0)}).`,
+        data: { type: 'refund_void_alert', saleId: String(settled._id), action: 'refund', method: 'mpesa' },
+        dedupeKey: `sale-correction:mpesa-refund:${settled._id}`,
+      }).catch(() => {});
+    }
   } catch (err) {
     console.error('[M-Pesa Reversal] Processing error:', err.message);
   }
@@ -440,7 +523,7 @@ export const handleB2CResult = async (req, res) => {
       return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
     }
     if (parsed.success && (!parsed.mpesaReceiptNumber ||
-        (parsed.transactionAmount != null && Number(parsed.transactionAmount) !== Math.ceil(transaction.amount)))) {
+        (parsed.transactionAmount != null && !sameMinorAmount(parsed.transactionAmount, transaction.amount)))) {
       console.error('[M-Pesa B2C] Result needs reconciliation:', String(transaction._id));
       return res.status(200).json({ ResultCode: 0, ResultDesc: 'Accepted' });
     }
@@ -515,6 +598,8 @@ export const verifyByReceipt = async (req, res) => {
       });
     }
 
+    if (transaction.status === 'success') await reconcileUnverifiedReceiptSale(transaction);
+
     return res.json({
       success: true,
       data: {
@@ -538,6 +623,77 @@ export const verifyByReceipt = async (req, res) => {
     return res.status(500).json({ success: false, message: 'Failed to verify transaction.' });
   }
 };
+
+/**
+ * Links a receipt-only sale once the authoritative M-Pesa transaction reaches
+ * success. This covers the race where the offline sale syncs before the
+ * provider callback, and makes the later correction visible to reporting and
+ * receipts without trusting the original offline entry.
+ */
+async function reconcileUnverifiedReceiptSale(transaction) {
+  if (transaction.status !== 'success' || !transaction.mpesaReceiptNumber || !transaction.paymentIntentId) return null;
+
+  const session = await mongoose.startSession();
+  try {
+    let linkedSale = null;
+    await session.withTransaction(async () => {
+      const freshTransaction = await MpesaTransaction.findOne({
+        _id: transaction._id,
+        shop: transaction.shop,
+        status: 'success',
+        paymentIntentId: transaction.paymentIntentId,
+        paymentIntentFingerprint: transaction.paymentIntentFingerprint,
+        paymentIntentExpiresAt: { $gt: new Date() },
+        saleId: null,
+      }).session(session);
+      if (!freshTransaction) return;
+
+      linkedSale = await Sale.findOne({
+        shop: transaction.shop,
+        paymentIntentId: transaction.paymentIntentId,
+        paymentIntentFingerprint: transaction.paymentIntentFingerprint,
+        mpesaReceiptNumber: transaction.mpesaReceiptNumber,
+        mpesaVerificationStatus: 'unverified',
+        mpesaTransactionId: null,
+        totalAmount: transaction.amount,
+        status: { $nin: ['voided', 'refunded'] },
+      }).session(session);
+      if (!linkedSale) return;
+
+      const claimed = await MpesaTransaction.findOneAndUpdate(
+        {
+          _id: freshTransaction._id,
+          shop: transaction.shop,
+          status: 'success',
+          paymentIntentId: transaction.paymentIntentId,
+          paymentIntentFingerprint: transaction.paymentIntentFingerprint,
+          paymentIntentExpiresAt: { $gt: new Date() },
+          saleId: null,
+        },
+        { $set: { saleId: linkedSale._id } },
+        { session, new: true },
+      );
+      if (!claimed) throw new Error('M-Pesa transaction was claimed concurrently.');
+
+      const updatedSale = await Sale.findOneAndUpdate(
+        {
+          _id: linkedSale._id,
+          shop: transaction.shop,
+          paymentIntentId: transaction.paymentIntentId,
+          mpesaVerificationStatus: 'unverified',
+          mpesaTransactionId: null,
+        },
+        { $set: { mpesaVerificationStatus: 'verified', mpesaTransactionId: freshTransaction._id } },
+        { session, new: true },
+      );
+      if (!updatedSale) throw new Error('Sale was claimed concurrently.');
+      linkedSale = updatedSale;
+    });
+    return linkedSale;
+  } finally {
+    await session.endSession();
+  }
+}
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 

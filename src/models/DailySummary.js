@@ -40,7 +40,19 @@ const dailySummarySchema = new mongoose.Schema({
     unclosed: { type: Number, default: 0 },
   },
   inventory: {
+    /** Products needing restock (low + out_of_stock + negative), using shared stock state. */
     lowStockCount: { type: Number, default: 0 },
+    lowOnlyCount: { type: Number, default: 0 },
+    outOfStockCount: { type: Number, default: 0 },
+    negativeStockCount: { type: Number, default: 0 },
+    negativeStockItems: [{
+      productId: { type: mongoose.Schema.Types.ObjectId },
+      name: String,
+      quantity: Number,
+      status: String,
+    }],
+    /** Snapshot of the shop-level negative-stock alert setting when generated. */
+    negativeStockAlertsEnabled: { type: Boolean, default: true },
     /** Net quantity moved by manual stock adjustments during the day. */
     adjustments: { type: Number, default: 0 },
     stockValue: { type: Number, default: 0 },
@@ -69,6 +81,13 @@ const dailySummarySchema = new mongoose.Schema({
     confirmedTotal: { type: Number, default: 0 },
     delta: { type: Number, default: 0 },
   },
+  /** Purchasing activity recorded during the business day (cancelled excluded). */
+  purchasing: {
+    count: { type: Number, default: 0 },
+    totalAmount: { type: Number, default: 0 },
+  },
+  /** IANA timezone the business day was computed in (new summaries). */
+  timezone: { type: String, default: undefined },
   /** Rule-based, human-readable takeaways rendered in the report UI. */
   insights: [{ type: String }],
   generatedAt: { type: Date, default: Date.now },

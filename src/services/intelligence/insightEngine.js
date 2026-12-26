@@ -15,6 +15,11 @@ export const generateDailyInsights = (today, trailingSummaries = []) => {
   const { totals, refunds, voids, shifts, inventory, bestSellers, mpesaReconciliation } = today;
   const insights = [];
 
+  if (inventory.negativeStockCount > 0) {
+    insights.push(
+      `${inventory.negativeStockCount} product${inventory.negativeStockCount === 1 ? ' is' : 's are'} oversold (negative stock) — check stock or purchases.`,
+    );
+  }
   if (totals.revenue === 0) {
     insights.push('No sales were recorded today.');
     return insights;
@@ -67,7 +72,7 @@ export const generateDailyInsights = (today, trailingSummaries = []) => {
     insights.push(`${voids.count} sales were voided today; frequent voids can signal training gaps or misuse.`);
   }
   if (inventory.lowStockCount > 0) {
-    insights.push(`${inventory.lowStockCount} product${inventory.lowStockCount === 1 ? ' is' : 's are'} at or below their low-stock alert.`);
+    insights.push(`${inventory.lowStockCount} product${inventory.lowStockCount === 1 ? ' needs' : 's need'} restocking (low or out of stock).`);
   }
   if (Math.abs(mpesaReconciliation.delta) > 1) {
     insights.push(`M-PESA records differ from recorded sales by ${Math.abs(mpesaReconciliation.delta).toFixed(0)} — reconcile before banking.`);

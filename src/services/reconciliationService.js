@@ -4,6 +4,7 @@ import Sale from '../models/Sale.js';
 import Expense from '../models/Expense.js';
 import Purchase from '../models/Purchase.js';
 import User from '../models/User.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
 
 const round2 = (n) => Math.round((n || 0) * 100) / 100;
 
@@ -131,7 +132,7 @@ export const getMonthlyFinancialReconciliation = async ({ shopId, start, end }) 
 
   const [revenueAgg, expenseAgg, expenseByCategoryAgg, purchaseAgg] = await Promise.all([
     Sale.aggregate([
-      { $match: { shop, status: { $nin: ['voided', 'refunded'] }, createdAt: { $gte: start, $lt: end } } },
+      { $match: { shop, status: { $nin: ['voided', 'refunded'] }, createdAt: { $gte: start, $lt: end }, ...confirmedPaymentMatch } },
       { $group: { _id: null, total: { $sum: '$totalAmount' }, count: { $sum: 1 } } },
     ]),
     Expense.aggregate([

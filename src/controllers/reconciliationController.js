@@ -1,5 +1,6 @@
 import { resolveRange } from '../utils/dateRanges.js';
 import { getCashierReconciliation, getMonthlyFinancialReconciliation } from '../services/reconciliationService.js';
+import { permissionDenied } from '../utils/permissionResponses.js';
 
 const shiftManagementEnabled = (req) => req.user.shop?.shiftManagementEnabled === true;
 
@@ -11,7 +12,7 @@ const shiftManagementEnabled = (req) => req.user.shop?.shiftManagementEnabled ==
  */
 export const getCashiers = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('view_reconciliation')) {
-    return res.status(403).json({ success: false, message: 'Access denied.' });
+    return permissionDenied(res, 'Access denied.');
   }
 
   if (!shiftManagementEnabled(req)) {

@@ -1,4 +1,5 @@
 import Sale from '../../models/Sale.js';
+import { confirmedPaymentMatch } from '../../utils/paymentAccounting.js';
 
 const Z_THRESHOLD = 1.5;
 const HISTORY_DAYS = 14;
@@ -22,6 +23,7 @@ export const detectSalesAnomaly = async (shopId) => {
     shop: shopId,
     status: { $nin: ['voided', 'refunded'] },
     createdAt: { $gte: historyStart },
+    ...confirmedPaymentMatch,
   }).select('totalAmount createdAt');
 
   const dailyTotals = new Map();

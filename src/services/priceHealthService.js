@@ -4,6 +4,7 @@ import Product from '../models/Product.js';
 import Sale from '../models/Sale.js';
 import Shop from '../models/Shop.js';
 import ProductPriceChange from '../models/ProductPriceChange.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
 
 const round = n => Math.round((n ?? 0) * 100) / 100;
 const finiteNumber = field => ({ $and: [{ $isNumber: field }, { $gte: [field, -Number.MAX_SAFE_INTEGER] }, { $lte: [field, Number.MAX_SAFE_INTEGER] }] });
@@ -56,7 +57,7 @@ export async function getPriceHealth(shopId, { page = 1, limit = 20, days = 30 }
   const [catalogue, losses, latest, business] = await Promise.all([
     Product.aggregate(inventory),
     Sale.aggregate([
-      { $match: { shop, status: { $in: ['completed', 'refund_pending'] }, createdAt: { $gte: start, $lte: end } } }, { $unwind: '$items' },
+      { $match: { shop, status: { $in: ['completed', 'refund_pending'] }, createdAt: { $gte: start, $lte: end }, ...confirmedPaymentMatch } }, { $unwind: '$items' },
       { $set: { known: { $and: [finiteNumber('$items.costTotal'), { $or: [{ $gt: ['$items.costTotal', 0] }, { $and: [{ $eq: ['$items.productType', 'service'] }, { $gte: ['$items.costTotal', 0] }] }] }, finiteNumber('$items.subtotal'), { $gte: ['$items.subtotal', 0] }] }, shortfall: { $max: [0, { $subtract: [safeNumber('$items.costTotal'), safeNumber('$items.subtotal')] }] } } },
       { $facet: {
         summary: [{ $group: { _id: null, recordedLoss: { $sum: { $cond: [{ $and: ['$known', { $ne: ['$items.costEstimated', true] }] }, '$shortfall', 0] } }, estimatedLoss: { $sum: { $cond: [{ $and: ['$known', { $eq: ['$items.costEstimated', true] }] }, '$shortfall', 0] } }, unknownCostLines: { $sum: { $cond: ['$known', 0, 1] } }, belowCostSaleLines: { $sum: { $cond: [{ $and: ['$known', { $gt: ['$shortfall', 0] }] }, 1, 0] } } } }],

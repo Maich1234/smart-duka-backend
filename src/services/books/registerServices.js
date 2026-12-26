@@ -2,6 +2,7 @@ import Sale from '../../models/Sale.js';
 import Expense from '../../models/Expense.js';
 import Purchase from '../../models/Purchase.js';
 import { buildBookDocument, money, periodBounds } from './bookDocument.js';
+import { isConfirmedPayment } from '../../utils/paymentAccounting.js';
 
 /**
  * The three plain registers: every sale, every expense, every purchase, in
@@ -21,13 +22,14 @@ const STATUS_LABEL = {
 };
 
 /** Excluded from totals, still printed. */
-const isNonRevenue = (status) => status === 'voided' || status === 'refunded';
+const isNonRevenue = (sale) =>
+  sale.status === 'voided' || sale.status === 'refunded' || !isConfirmedPayment(sale);
 
 export async function buildSalesRegister({ shop, ownerName, from, to }) {
   const { start, end } = periodBounds(from, to);
 
   const sales = await Sale.find({ shop: shop._id, createdAt: { $gte: start, $lte: end } })
-    .select('invoiceNumber totalAmount paymentMethod paymentMethodLabel createdAt status items staff')
+    .select('invoiceNumber totalAmount paymentMethod paymentMethodLabel mpesaVerificationStatus mpesaTransactionId createdAt status items staff')
     .populate('staff', 'name')
     .sort({ createdAt: 1 })
     .lean();
@@ -35,7 +37,7 @@ export async function buildSalesRegister({ shop, ownerName, from, to }) {
   let total = 0;
   let counted = 0;
   const rows = sales.map((sale) => {
-    const excluded = isNonRevenue(sale.status);
+    const excluded = isNonRevenue(sale);
     if (!excluded) {
       total = money(total + sale.totalAmount);
       counted += 1;
@@ -47,7 +49,9 @@ export async function buildSalesRegister({ shop, ownerName, from, to }) {
       staff: sale.staff?.name ?? '',
       items: itemCount,
       method: sale.paymentMethodLabel || sale.paymentMethod || '',
-      status: STATUS_LABEL[sale.status] ?? sale.status,
+      status: !isConfirmedPayment(sale)
+        ? 'M-Pesa verification pending'
+        : STATUS_LABEL[sale.status] ?? sale.status,
       // Blanked rather than zeroed: the sale had a value, it just doesn't
       // count. A zero would read as a free sale.
       amount: excluded ? '' : money(sale.totalAmount),
@@ -74,6 +78,7 @@ export async function buildSalesRegister({ shop, ownerName, from, to }) {
     totals: { amount: total, sales: counted },
     footnotes: [
       'Voided and refunded sales are listed but excluded from the total.',
+      'Sales awaiting M-Pesa verification are listed but excluded from the total.',
       'Sales awaiting an M-Pesa reversal still count — the money has not gone back yet.',
     ],
   });

@@ -1,6 +1,7 @@
 import Sale from '../../models/Sale.js';
 import Expense from '../../models/Expense.js';
 import { buildBookDocument, money, periodBounds } from './bookDocument.js';
+import { confirmedPaymentMatch } from '../../utils/paymentAccounting.js';
 
 /**
  * Simplified Profit & Loss: revenue → cost of goods sold → gross profit →
@@ -42,7 +43,7 @@ export async function buildProfitLoss({ shop, ownerName, from, to }) {
 
   const [saleAgg, refundAgg, expenses] = await Promise.all([
     Sale.aggregate([
-      { $match: { shop: shopId, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lte: end } } },
+      { $match: { shop: shopId, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lte: end }, ...confirmedPaymentMatch } },
       { $unwind: '$items' },
       {
         $group: {

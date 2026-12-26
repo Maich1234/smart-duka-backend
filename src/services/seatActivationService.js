@@ -14,6 +14,8 @@ export async function activateSeatPayment(payment) {
   if (!staff || staff.isActive) return;
 
   staff.isActive = true;
+  // Reactivation changes effective access (login/account status).
+  staff.accessVersion = (Number.isFinite(staff.accessVersion) ? staff.accessVersion : 0) + 1;
   await staff.save();
 
   // Real (non-system-generated) email — this is the first point the staff

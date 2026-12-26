@@ -5,6 +5,21 @@ export const getProfile = async (req, res) => {
   res.json({ success: true, data: user });
 };
 
+/** Lightweight access-version check for client permission reconciliation. */
+export const getAccessVersion = async (req, res) => {
+  const user = await User.findById(req.user._id).select('role isActive accessVersion');
+  if (!user) return res.status(401).json({ success: false, message: 'Account unavailable.' });
+  if (!user.isActive) return res.status(401).json({ success: false, message: 'Account deactivated. Please contact owner.' });
+  res.json({
+    success: true,
+    data: {
+      accessVersion: user.accessVersion ?? 0,
+      role: user.role,
+      isActive: user.isActive,
+    },
+  });
+};
+
 export const updateProfile = async (req, res) => {
   const { name, email, phone } = req.body;
   const user = await User.findById(req.user._id);

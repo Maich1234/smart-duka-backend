@@ -6,6 +6,8 @@ import {
   getProducts,
   getProductCategories,
   getProductById,
+  lookupProductByBarcode,
+  getInventoryStats,
   createProduct,
   updateProduct,
   deleteProduct,
@@ -21,8 +23,11 @@ const router = express.Router();
 
 router.use(protect);
 router.get('/', staffOrOwner, getProducts);
-// Must precede '/:id' — otherwise Express matches "categories" as an id.
+// Must precede '/:id' — otherwise Express matches "categories"/"stats" as an id.
 router.get('/categories', staffOrOwner, getProductCategories);
+router.get('/stats', staffOrOwner, getInventoryStats);
+// Exact barcode lookup for product-entry forms; must precede '/:id'.
+router.get('/lookup/barcode', staffOrOwner, lookupProductByBarcode);
 const importLimiter = rateLimit({ windowMs: 60000, limit: 5, keyGenerator: req => String(req.user._id), standardHeaders: true, legacyHeaders: false, message: { success: false, code: 'IMPORT_RATE_LIMITED', message: 'Too many import attempts. Wait one minute, then retry this preview.' } });
 router.get('/import/template', ownerOnly, downloadImportTemplate);
 router.get('/import/:batchId', ownerOnly, getProductImport);

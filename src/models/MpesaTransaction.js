@@ -43,9 +43,19 @@ const mpesaTransactionSchema = new mongoose.Schema({
   },
   // Idempotency key sent by client to deduplicate retried requests
   idempotencyKey: { type: String, index: true },
+  // Stable payment-intent identity shared by the STK attempt and the eventual
+  // Sale. It is intentionally separate from provider receipt identity.
+  paymentIntentId: { type: String, index: true },
+  paymentIntentFingerprint: { type: String, maxlength: 2048 },
+  paymentIntentVersion: { type: String, maxlength: 64 },
+  paymentIntentExpiresAt: { type: Date, index: true },
 }, { timestamps: true });
 
 // Unique idempotency key per shop — sparse so documents without the key are not constrained
 mpesaTransactionSchema.index({ shop: 1, idempotencyKey: 1 }, { unique: true, sparse: true });
+mpesaTransactionSchema.index({ shop: 1, paymentIntentId: 1 }, { unique: true, sparse: true });
+// Provider receipt identity is unique within a DuQana shop/till. This is
+// additive and sparse so legacy transactions without a receipt remain valid.
+mpesaTransactionSchema.index({ shop: 1, mpesaReceiptNumber: 1 }, { unique: true, sparse: true });
 
 export default mongoose.model('MpesaTransaction', mpesaTransactionSchema);

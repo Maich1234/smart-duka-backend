@@ -2,13 +2,15 @@ import { recordProductPriceChange } from './productPriceHistoryService.js';
 import Product from '../models/Product.js';
 import InventoryMovement from '../models/InventoryMovement.js';
 import { allocateAdditionalCosts, landedUnitCost, round2 } from './purchaseCostAllocation.js';
+import { productTracksInventory } from '../utils/trackInventory.js';
 
 const roundQuantity = (value) => Math.round(value * 1000) / 1000;
 
 export class PurchaseLineError extends Error {
-  constructor(message, status = 400) {
+  constructor(message, status = 400, publicCode = undefined) {
     super(message);
     this.status = status;
+    if (publicCode) this.publicCode = publicCode;
   }
 }
 
@@ -54,7 +56,7 @@ export const resolvePurchaseTarget = (product, item) => {
   if (type === 'bundle' || type === 'service') {
     throw new PurchaseLineError(`${product.name} is a ${type} item and can't be purchased directly.`);
   }
-  if (!product.trackInventory) {
+  if (!productTracksInventory(product)) {
     throw new PurchaseLineError(`${product.name} does not track inventory, so it can't be purchased.`);
   }
   if (type === 'configurable') {
@@ -172,7 +174,7 @@ export async function reversePurchaseStock(purchase, session) {
     if (!product) continue;
 
     const type = product.productType || 'standard';
-    if (!history.length && (type === 'bundle' || type === 'service' || !product.trackInventory)) continue;
+    if (!history.length && (type === 'bundle' || type === 'service' || !productTracksInventory(product))) continue;
 
     let target;
     if (item.variantId || (!history.length && type === 'configurable')) {

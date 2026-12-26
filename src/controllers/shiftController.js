@@ -1,8 +1,10 @@
+import mongoose from 'mongoose';
 import Shift from '../models/Shift.js';
 import User from '../models/User.js';
 import NotificationLog from '../models/NotificationLog.js';
 import { getActiveShift, buildShiftSummary } from '../services/shiftService.js';
 import { sendPushToUser } from '../utils/push.js';
+import { notifyShopEvent } from '../services/notificationSettingsService.js';
 import { logAudit } from '../services/auditLogService.js';
 import { parsePagination } from '../utils/pagination.js';
 
@@ -112,6 +114,17 @@ const notifyOwnersShiftClosed = async (shift, staffName) => {
 
   const title = `🧾 ${staffName} closed their shift`;
   const body = `${s.salesCount} sales · ${s.grossSales.toFixed(0)} total (cash ${s.byMethod.cash.total.toFixed(0)}, M-PESA ${s.byMethod.mpesa.total.toFixed(0)}) · ${discrepancyText}`;
+
+  if (mongoose.connection.readyState === 1) {
+    await notifyShopEvent({
+      shopId: shift.shop,
+      eventKey: 'shift_closed',
+      title,
+      body,
+      data: { type: 'shift_closed', shiftId: String(shift._id) },
+    });
+    return;
+  }
 
   const owners = await User.find({ shop: shift.shop, role: 'owner' });
   for (const owner of owners) {

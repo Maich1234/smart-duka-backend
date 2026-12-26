@@ -15,9 +15,15 @@ import { sendPushToUser } from '../utils/push.js';
 import { notifySecurityEvent } from '../utils/securityAlerts.js';
 import { isSystemGeneratedEmail } from '../utils/staffEmailSlug.js';
 import { sendVerificationEmail } from '../utils/emailVerification.js';
+import { notifyShopEvent } from '../services/notificationSettingsService.js';
 
 /** Order-independent equality for the permissions string arrays, so resending the same set isn't flagged as a change. */
 const sameStringSet = (a = [], b = []) => a.length === b.length && [...a].sort().join() === [...b].sort().join();
+
+/** Bump the effective-access version for any change that affects staff capabilities. */
+const bumpAccessVersion = (staff) => {
+  staff.accessVersion = (Number.isFinite(staff.accessVersion) ? staff.accessVersion : 0) + 1;
+};
 
 /**
  * Login guarantees at most one unrevoked+unexpired RefreshToken per staff
@@ -52,14 +58,24 @@ export const getStaff = async (req, res) => {
     if (startDate) query.createdAt.$gte = new Date(startDate);
     if (endDate) query.createdAt.$lte = new Date(endDate);
   }
-  const [staff, total] = await Promise.all([
+  const teamScope = { role: 'staff', shop: req.user.shop._id };
+  const [staff, total, teamTotal, inactiveTotal] = await Promise.all([
     User.find(query).select('-password').sort({ createdAt: -1 }).skip(skip).limit(limit),
     User.countDocuments(query),
+    User.countDocuments(teamScope),
+    User.countDocuments({ ...teamScope, isActive: false }),
   ]);
   res.json({
     success: true,
     data: await attachActiveSessions(staff),
     pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+    // Whole-team counts, independent of the current search/pagination, so
+    // list headers don't report "10 team members" on a 30-person shop.
+    summary: {
+      total: teamTotal,
+      inactive: inactiveTotal,
+      active: Math.max(0, teamTotal - inactiveTotal),
+    },
   });
 };
 
@@ -112,6 +128,16 @@ export const createStaff = async (req, res) => {
   // and the charge rides to the next invoice exactly as it does today.
   const platform = await PlatformConfig.get();
   const immediateChargeRecommended = Boolean(platform.immediateSeatBilling) && (adjustment?.proratedAmount ?? 0) > 0;
+
+  await notifyShopEvent({
+    shopId,
+    eventKey: 'staff_access_changed',
+    title: 'Staff member added',
+    body: `${staff.name} was added to your team.`,
+    data: { type: 'staff_access_changed', staffId: String(staff._id) },
+    dedupeKey: `staff-access:added:${staff._id}`,
+    excludeUserId: req.user._id,
+  }).catch(() => {});
 
   const staffResponse = staff.toObject();
   delete staffResponse.password;
@@ -175,26 +201,68 @@ export const checkStaffEmailAvailability = async (req, res) => {
 
 export const updateStaff = async (req, res) => {
   const shopId = req.user.shop._id;
-  const { name, email, phone, isActive, permissions, commissionEligible } = req.body;
+  const { name, email, phone, isActive, permissions, commissionEligible, expectedAccessVersion } = req.body;
+  const nextEmail = typeof email === 'string' ? email.trim().toLowerCase() : undefined;
+  let deactivated = false;
   const { staff, changes, previousEmail, adjustment } = await mutateStaffWithBilling({
     shopId,
     mutate: async session => {
       const staff = await User.findOne({ _id: req.params.id, role: 'staff', shop: shopId }).session(session);
       if (!staff) throw Object.assign(new Error('Staff not found'), { status: 404 });
+      const currentAccessVersion = Number.isFinite(staff.accessVersion) ? staff.accessVersion : 0;
+      if (expectedAccessVersion !== undefined && currentAccessVersion !== expectedAccessVersion) {
+        throw Object.assign(
+          new Error('This staff member was updated by someone else. Reload the latest permissions and try again.'),
+          { status: 409, publicCode: 'STAFF_ACCESS_CONFLICT' },
+        );
+      }
       const previousEmail = staff.email;
       const nextPermissions = permissions ? withImpliedPermissions(permissions) : null;
       const changes = [];
-      if (name) staff.name = name;
-      if (email && email !== staff.email) { changes.push(`email changed to ${email}`); staff.email = email; }
+      let accessChanged = false;
+      if (name && name !== staff.name) {
+        changes.push('name changed');
+        staff.name = name;
+      }
+      const emailChanged = !!nextEmail && nextEmail !== staff.email;
+      if (emailChanged) {
+        // Email is globally unique across accounts (owner, staff, other shops).
+        // Check before mutating so the owner gets a clear 409 instead of a raw
+        // duplicate-key failure after the billing transaction retries.
+        const emailOwner = await User.findOne({ email: nextEmail, _id: { $ne: staff._id } }).select('_id').session(session);
+        if (emailOwner) {
+          throw Object.assign(
+            new Error('An account with this email address already exists.'),
+            { status: 409, publicCode: 'STAFF_EMAIL_IN_USE' },
+          );
+        }
+        changes.push(`email changed to ${nextEmail}`);
+        staff.email = nextEmail;
+      }
       if (phone && phone !== staff.phone) { changes.push(`phone number changed to ${phone}`); staff.phone = phone; }
       if (isActive !== undefined && isActive !== staff.isActive) {
         changes.push(isActive ? 'account reactivated' : 'account deactivated');
         staff.isActive = isActive;
+        accessChanged = true;
+        if (isActive === false) deactivated = true;
       }
-      if (nextPermissions && !sameStringSet(nextPermissions, staff.permissions)) changes.push('permissions updated');
-      if (nextPermissions) staff.permissions = nextPermissions;
-      if (commissionEligible !== undefined) staff.commissionEligible = commissionEligible;
+      if (nextPermissions && !sameStringSet(nextPermissions, staff.permissions)) {
+        changes.push('permissions updated');
+        staff.permissions = nextPermissions;
+        accessChanged = true;
+      }
+      if (commissionEligible !== undefined && commissionEligible !== staff.commissionEligible) {
+        changes.push(commissionEligible ? 'commission eligibility enabled' : 'commission eligibility disabled');
+        staff.commissionEligible = commissionEligible;
+        accessChanged = true;
+      }
+      if (accessChanged) bumpAccessVersion(staff);
       await staff.save({ session });
+      if (deactivated) {
+        // Revoke in the same transaction as the deactivation: an immediately
+        // deactivated staff member must not keep using or refresh a session.
+        await revokeAllSessions(staff._id, 'staff_deactivated', session);
+      }
       return { staff, changes, previousEmail, billingReason: isActive ? 'staff_reactivated' : 'staff_deactivated' };
     },
   });
@@ -202,17 +270,28 @@ export const updateStaff = async (req, res) => {
   if (changes.length > 0) {
     await logAudit({
       shopId,
-      userId: staff._id,
+      userId: req.user._id,
       action: 'auth.staff_update',
       entityType: 'User',
       entityId: staff._id,
-      details: { changes, performedBy: req.user._id },
+      details: { changes, performedBy: req.user._id, staffId: staff._id },
       req,
     });
     // Alert the pre-change email — if this account is ever taken over, the
     // real staff member is still warned even when the change comes from
     // their own owner's account.
     await notifySecurityEvent(staff, 'staff_account_updated', { req, detail: changes.join(', '), email: previousEmail || staff.email });
+  }
+
+  if (changes.length > 0) {
+    await notifyShopEvent({
+      shopId,
+      eventKey: 'staff_access_changed',
+      title: staff.isActive === false ? 'Staff account deactivated' : 'Staff account updated',
+      body: `${staff.name}: ${changes.join('; ')}`,
+      data: { type: 'staff_access_changed', staffId: String(staff._id) },
+      excludeUserId: req.user._id,
+    }).catch(() => {});
   }
 
   const staffResponse = staff.toObject();
@@ -226,15 +305,25 @@ export const updateStaff = async (req, res) => {
 
 export const deleteStaff = async (req, res) => {
   const shopId = req.user.shop._id;
-  await mutateStaffWithBilling({
+  const { staff } = await mutateStaffWithBilling({
     shopId, reason: 'staff_removed',
     mutate: async session => {
       const staff = await User.findOne({ _id: req.params.id, role: 'staff', shop: shopId }).session(session);
       if (!staff) throw Object.assign(new Error('Staff not found'), { status: 404 });
       await staff.deleteOne({ session });
+      await revokeAllSessions(staff._id, 'staff_removed', session);
       return { staff };
     },
   });
+
+  await notifyShopEvent({
+    shopId,
+    eventKey: 'staff_access_changed',
+    title: 'Staff member removed',
+    body: `${staff?.name ?? 'A staff member'} was removed from your team.`,
+    data: { type: 'staff_access_changed', staffId: String(req.params.id) },
+    excludeUserId: req.user._id,
+  }).catch(() => {});
 
   res.json({ success: true, message: 'Staff deleted successfully' });
 };
@@ -331,19 +420,29 @@ export const updateStaffPermissions = async (req, res) => {
   const staff = await User.findOne({ _id: req.params.id, role: 'staff', shop: req.user.shop._id });
   if (!staff) return res.status(404).json({ success: false, message: 'Staff not found' });
 
-  staff.permissions = withImpliedPermissions(permissions);
-  await staff.save();
+  const nextPermissions = withImpliedPermissions(permissions);
+  const changed = !sameStringSet(nextPermissions, staff.permissions);
+  if (changed) {
+    staff.permissions = nextPermissions;
+    bumpAccessVersion(staff);
+    await staff.save();
 
-  await logAudit({
-    shopId: req.user.shop._id,
-    userId: staff._id,
-    action: 'auth.permissions_update',
-    entityType: 'User',
-    entityId: staff._id,
-    details: { performedBy: req.user._id },
-    req,
+    await logAudit({
+      shopId: req.user.shop._id,
+      userId: staff._id,
+      action: 'auth.permissions_update',
+      entityType: 'User',
+      entityId: staff._id,
+      details: { performedBy: req.user._id },
+      req,
+    });
+    await notifySecurityEvent(staff, 'permissions_updated', { req });
+  }
+
+  res.json({
+    success: true,
+    data: staff.permissions,
+    accessVersion: staff.accessVersion,
+    changed,
   });
-  await notifySecurityEvent(staff, 'permissions_updated', { req });
-
-  res.json({ success: true, data: staff.permissions });
 };

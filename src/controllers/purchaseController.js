@@ -11,10 +11,12 @@ import {
 import { round2 } from '../services/purchaseCostAllocation.js';
 import { getPurchaseStats, getPurchaseAnalytics } from '../services/purchaseSummaryService.js';
 import { logAudit } from '../services/auditLogService.js';
+import { notifyShopEvent } from '../services/notificationSettingsService.js';
 import { parsePagination } from '../utils/pagination.js';
 import { escapeRegex } from '../utils/escapeRegex.js';
 
 import { canViewPurchasePrices, presentPurchase } from '../services/purchaseVisibility.js';
+import { PERMISSION_DENIED_CODE, permissionDenied } from '../utils/permissionResponses.js';
 
 /**
  * Builds the embedded items[] snapshot for a create/update, validating each
@@ -81,7 +83,7 @@ const needsOwnerApproval = (user) => user.role !== 'owner' && (
 
 export const createPurchase = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('create_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const { supplierId, supplierName, items, additionalCosts, paymentMethod, purchaseDate } = req.body;
@@ -139,6 +141,21 @@ export const createPurchase = async (req, res) => {
       req,
     }).catch(() => {});
 
+    // Optional shop-configured purchasing notification (never includes cost
+    // totals, so any permitted staff recipient sees the same safe copy).
+    const eventKey = requiresApproval ? 'purchase_pending_approval' : 'purchase_recorded';
+    const itemCount = built.items.length;
+    const supplierLabel = supplierDoc?.name ?? supplierName ?? '';
+    await notifyShopEvent({
+      shopId: shop,
+      eventKey,
+      title: requiresApproval ? 'Purchase waiting for approval' : 'Purchase recorded',
+      body: `${itemCount} item${itemCount === 1 ? '' : 's'}${supplierLabel ? ` from ${supplierLabel}` : ''} ${requiresApproval ? 'need owner approval before stock updates.' : 'recorded and stock updated.'}`,
+      data: { type: eventKey, purchaseId: String(purchase._id) },
+      dedupeKey: `purchase:${purchase._id}:${requiresApproval ? 'pending' : 'recorded'}`,
+      excludeUserId: req.user._id,
+    }).catch(() => {});
+
     const data = presentPurchase(purchase, req.user);
     res.status(201).json({
       success: true,
@@ -148,7 +165,7 @@ export const createPurchase = async (req, res) => {
         : 'Purchase recorded and stock updated.',
     });
   } catch (error) {
-    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, message: error.message });
+    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, ...(error.publicCode ? { code: error.publicCode } : {}), message: error.message });
     throw error;
   } finally {
     await session.endSession();
@@ -157,7 +174,7 @@ export const createPurchase = async (req, res) => {
 
 export const getPurchases = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('view_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const { startDate, endDate, staffId, supplierId, productId, status, minCost, maxCost, search, sort } = req.query;
@@ -220,7 +237,7 @@ export const getPurchases = async (req, res) => {
 
 export const getPurchaseById = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('view_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const purchase = await Purchase.findOne({ _id: req.params.id, shop: req.user.shop._id })
@@ -242,7 +259,7 @@ export const getPurchaseById = async (req, res) => {
  */
 export const updatePurchase = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('edit_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -267,7 +284,7 @@ export const updatePurchase = async (req, res) => {
       // the same stock movement createPurchase gates behind owner approval, so
       // a staffer denied that approval on create can't get it back through edit.
       if (purchase.status === 'completed' && needsOwnerApproval(req.user)) {
-        throw new PurchaseLineError('You need update-inventory permission to edit a completed purchase — ask an owner to make this change.', 403);
+        throw new PurchaseLineError('You need update-inventory permission to edit a completed purchase — ask an owner to make this change.', 403, PERMISSION_DENIED_CODE);
       }
 
       if (purchase.inventoryUpdated) {
@@ -323,7 +340,7 @@ export const updatePurchase = async (req, res) => {
     const data = presentPurchase(purchase, req.user);
     res.json({ success: true, data, message: 'Purchase updated.' });
   } catch (error) {
-    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, message: error.message });
+    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, ...(error.publicCode ? { code: error.publicCode } : {}), message: error.message });
     throw error;
   } finally {
     await session.endSession();
@@ -336,7 +353,7 @@ export const updatePurchase = async (req, res) => {
  */
 export const deletePurchase = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('delete_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -367,7 +384,7 @@ export const deletePurchase = async (req, res) => {
 
     res.json({ success: true, data: presentPurchase(purchase, req.user), message: 'Purchase cancelled and stock reversed.' });
   } catch (error) {
-    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, message: error.message });
+    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, ...(error.publicCode ? { code: error.publicCode } : {}), message: error.message });
     throw error;
   } finally {
     await session.endSession();
@@ -403,7 +420,7 @@ export const approvePurchase = async (req, res) => {
 
     res.json({ success: true, data: purchase.toObject(), message: 'Purchase approved — stock updated.' });
   } catch (error) {
-    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, message: error.message });
+    if (error instanceof PurchaseLineError) return res.status(error.status).json({ success: false, ...(error.publicCode ? { code: error.publicCode } : {}), message: error.message });
     throw error;
   } finally {
     await session.endSession();
@@ -412,7 +429,7 @@ export const approvePurchase = async (req, res) => {
 
 export const getPurchaseStatsHandler = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('view_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
   const stats = await getPurchaseStats(req.user.shop._id);
   stats.recentPurchases = stats.recentPurchases.map(purchase => presentPurchase(purchase, req.user));
@@ -422,9 +439,9 @@ export const getPurchaseStatsHandler = async (req, res) => {
 
 export const getPurchaseAnalyticsHandler = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('view_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
-  if (!canViewPurchasePrices(req.user)) return res.status(403).json({ success: false, message: 'You do not have permission to view purchase cost reports.' });
+  if (!canViewPurchasePrices(req.user)) return permissionDenied(res, 'You do not have permission to view purchase cost reports.');
   const { period } = req.query;
   const data = await getPurchaseAnalytics(req.user.shop._id, { period });
   res.json({ success: true, data });

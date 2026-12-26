@@ -18,13 +18,13 @@ function makeRes() {
   return { statusCode: 200, body: undefined, status(c) { this.statusCode = c; return this; }, json(b) { this.body = b; return this; } };
 }
 
-function makeReq({ items, paymentMethod = 'cash', customerId, mpesaTransactionId, mpesaReceiptNumber, headers = {} } = {}) {
+function makeReq({ items, paymentMethod = 'cash', customerId, mpesaTransactionId, mpesaPaymentIntentId, mpesaPaymentIntentFingerprint, mpesaReceiptNumber, headers = {} } = {}) {
   return {
     user: {
       _id: 'user1', name: 'Amina', role: 'staff', permissions: ['record_sale', 'make_credit_sale'], commissionEligible: false,
       shop: { _id: 'shop1', currency: 'KES', paymentMethods: [{ key: 'cash', enabled: true }, { key: 'mpesa', enabled: true }, { key: 'credit', enabled: true }], creditSettings: { enabled: true, defaultCreditLimit: 3000, defaultCollectionPeriodDays: 7, productPolicy: 'ALL_PRODUCTS', overduePolicy: 'BLOCK' } },
     },
-    body: { items, paymentMethod, customerId, mpesaTransactionId, mpesaReceiptNumber },
+    body: { items, paymentMethod, customerId, mpesaTransactionId, mpesaPaymentIntentId, mpesaPaymentIntentFingerprint, mpesaReceiptNumber },
     headers,
   };
 }
@@ -93,12 +93,36 @@ test('credit sale: books a debt via bookDebt and returns the account summary', a
 test('rejects a second sale linking an already-claimed M-Pesa transaction', async () => {
   mock.method(MpesaTransaction, 'findOne', async () => ({ _id: 'mtx1', status: 'success', saleId: 'sale-already' }));
 
-  const req = makeReq({ items: [{ productId: String(PRODUCT._id), quantity: 1 }], paymentMethod: 'mpesa', mpesaTransactionId: 'mtx1' });
+  const req = makeReq({ items: [{ productId: String(PRODUCT._id), quantity: 1 }], paymentMethod: 'mpesa', mpesaTransactionId: 'mtx1', mpesaPaymentIntentId: 'intent-1', mpesaPaymentIntentFingerprint: 'fingerprint-1' });
   const res = makeRes();
   await createSale(req, res);
 
   assert.equal(res.statusCode, 400);
   assert.match(res.body.message, /already been linked/);
+});
+
+test('rejects a confirmed M-Pesa transaction without its payment intent', async () => {
+  mock.method(MpesaTransaction, 'findOne', async () => ({ _id: 'mtx1', status: 'success', saleId: null }));
+
+  const req = makeReq({ items: [{ productId: String(PRODUCT._id), quantity: 1 }], paymentMethod: 'mpesa', mpesaTransactionId: 'mtx1' });
+  const res = makeRes();
+  await createSale(req, res);
+
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.code, 'PAYMENT_INTENT_REQUIRED');
+});
+
+test('rejects a confirmed M-Pesa transaction without server fingerprint evidence', async () => {
+  const tx = { _id: 'mtx1', status: 'success', saleId: null, session() { return this; } };
+  mock.method(MpesaTransaction, 'findOne', () => tx);
+  mock.method(Product, 'find', () => ({ session: async () => [PRODUCT] }));
+
+  const req = makeReq({ items: [{ productId: String(PRODUCT._id), quantity: 1 }], paymentMethod: 'mpesa', mpesaTransactionId: 'mtx1', mpesaPaymentIntentId: 'intent-1' });
+  const res = makeRes();
+  await createSale(req, res);
+
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.code, 'PAYMENT_INTENT_MISMATCH');
 });
 
 function stubManualMpesaSale({ existing = null, duplicateClaim = false } = {}) {

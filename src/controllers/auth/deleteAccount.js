@@ -6,6 +6,7 @@ import CreditTransaction from '../../models/CreditTransaction.js';
 import DevicePushToken from '../../models/DevicePushToken.js';
 import Shop from '../../models/Shop.js';
 import Subscription from '../../models/Subscription.js';
+import NotificationSettings from '../../models/NotificationSettings.js';
 import { revokeAllSessions } from '../../services/refreshTokenService.js';
 import { mutateStaffWithBilling } from '../../services/staffBillingMutation.js';
 import { logAudit } from '../../services/auditLogService.js';
@@ -348,6 +349,9 @@ export async function purgeScheduledDeletions(now = new Date()) {
             );
             await Message.deleteMany({ shop: shopId }).session(session);
             await Conversation.deleteMany({ shop: shopId }).session(session);
+            // Shop-scoped notification configuration carries recipient user
+            // ids and owner preferences — never leave it orphaned after purge.
+            await NotificationSettings.deleteMany({ shop: shopId }).session(session);
             await DevicePushToken.deleteMany({ user: { $in: [user._id, ...cascadedStaffIds] } }, { session });
             await User.deleteMany({ shop: shopId }).session(session);
             await Subscription.deleteOne({ shop: shopId }).session(session);

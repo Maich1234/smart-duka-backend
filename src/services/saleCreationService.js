@@ -6,6 +6,7 @@ import MpesaReceiptClaim from '../models/MpesaReceiptClaim.js';
 import Customer from '../models/Customer.js';
 import { signReceiptToken } from '../utils/receiptToken.js';
 import { resolveSaleLine, SaleLineError } from './pricingEngine.js';
+import { round2, roundLineTotal, sumRoundedLineTotals } from '../utils/moneyRounding.js';
 import {
   MPESA_METHOD_KEY,
   enabledMethodKeys,
@@ -19,6 +20,7 @@ import {
   summariseAccount,
 } from './creditService.js';
 import { getActiveShift } from './shiftService.js';
+import { fingerprintResolvedSale, sameMinorAmount } from './paymentIntentService.js';
 
 /**
  * A client-facing rejection (unavailable payment method, permission denied,
@@ -52,9 +54,13 @@ export const createSaleTransaction = async ({
   items,
   paymentMethod,
   mpesaTransactionId,
+  mpesaPaymentIntentId,
+  mpesaPaymentIntentFingerprint,
   mpesaReceiptNumber,
   customerId,
   idempotencyKey,
+  paymentIntentExpectedFingerprint,
+  expectedQuotationTotal,
   beforeCommit,
 }) => {
   const shop = user.shop._id;
@@ -117,18 +123,38 @@ export const createSaleTransaction = async ({
   const enteredReceipt = typeof mpesaReceiptNumber === 'string' ? mpesaReceiptNumber.trim().toUpperCase() : '';
   if (paymentMethod === MPESA_METHOD_KEY) {
     if (mpesaTransactionId) {
+      if (!mpesaPaymentIntentId) {
+        throw new SaleRejection(400, 'A payment intent is required to settle an M-Pesa transaction.', 'PAYMENT_INTENT_REQUIRED');
+      }
       // Normal STK push flow — confirm the transaction succeeded
-      mpesaTx = await MpesaTransaction.findOne({ _id: mpesaTransactionId, shop, status: 'success' });
+      mpesaTx = await MpesaTransaction.findOne({
+        _id: mpesaTransactionId,
+        shop,
+        requestedBy: user._id,
+        paymentIntentId: mpesaPaymentIntentId,
+        status: 'success',
+          paymentIntentExpiresAt: { $gt: new Date() },
+      });
       if (!mpesaTx) {
         throw new SaleRejection(400, 'M-Pesa payment not confirmed. Please wait for payment confirmation before recording the sale.');
       }
       if (mpesaTx.saleId) {
         throw new SaleRejection(400, 'This M-Pesa transaction has already been linked to a sale.');
       }
-    } else if (enteredReceipt) {
-      mpesaTx = await MpesaTransaction.findOne({ mpesaReceiptNumber: enteredReceipt, shop });
+    } else if (enteredReceipt && mpesaPaymentIntentId) {
+      mpesaTx = await MpesaTransaction.findOne({
+        mpesaReceiptNumber: enteredReceipt,
+        shop,
+        requestedBy: user._id,
+        paymentIntentId: mpesaPaymentIntentId,
+        status: 'success',
+          paymentIntentExpiresAt: { $gt: new Date() },
+      });
       if (mpesaTx?.saleId) {
         throw new SaleRejection(400, 'This M-Pesa receipt has already been linked to a sale.');
+      }
+      if (!mpesaTx) {
+        throw new SaleRejection(400, 'This receipt is not linked to the intended payment attempt.', 'PAYMENT_INTENT_MISMATCH');
       }
     }
   }
@@ -198,7 +224,7 @@ export const createSaleTransaction = async ({
         if (!item.productId) {
           const quantity = Number(item.quantity);
           const unitPrice = Number(item.unitPrice);
-          const subtotalLine = Math.round(quantity * unitPrice * 100) / 100;
+          const subtotalLine = roundLineTotal(quantity, unitPrice);
           totalAmount += subtotalLine;
           saleItems.push({
             productName: item.name,
@@ -240,7 +266,7 @@ export const createSaleTransaction = async ({
           unitCost,
           costTotal: unitCost === null
             ? null
-            : Math.round(unitCost * resolved.quantity * 100) / 100,
+            : roundLineTotal(resolved.quantity, unitCost),
           subtotal: resolved.subtotal,
           discountAmount: resolved.discountAmount || 0,
           appliedPromotionLabel: resolved.appliedPromotionLabel,
@@ -252,16 +278,48 @@ export const createSaleTransaction = async ({
         });
       }
 
+      // PD-05: normalise the document total from the rounded line totals so
+      // persisted Sale.totalAmount equals the invoice total exactly.
+      totalAmount = sumRoundedLineTotals(saleItems.map((line) => line.subtotal));
+      totalCommission = round2(totalCommission);
+
+      // Quotation conversion must not silently book a different total than the
+      // customer was quoted. Promotions or catalogue prices may have changed
+      // since the quotation was drafted; block before any payment/sale/credit
+      // mutation so the quotation can be updated/reissued under a recorded
+      // pricing policy (PD-15) rather than taking payment against a mismatch.
+      if (
+        expectedQuotationTotal !== undefined
+        && !sameMinorAmount(totalAmount, expectedQuotationTotal)
+      ) {
+        throw new SaleRejection(
+          409,
+          'This quotation total no longer matches current prices or promotions. Update the quotation before converting.',
+          'QUOTATION_TOTAL_CHANGED',
+        );
+      }
+
       if (mpesaTx) {
         // Re-read within the transaction: a typed receipt may match an
         // unconfirmed transaction, and confirmation alone is not proof that
         // its amount covers this basket. Never trust a client-side total.
-        const confirmed = await MpesaTransaction.findOne({ _id: mpesaTx._id, shop }).session(session);
+        const confirmed = await MpesaTransaction.findOne({
+          _id: mpesaTx._id,
+          shop,
+          requestedBy: user._id,
+          paymentIntentId: mpesaPaymentIntentId,
+        }).session(session);
         if (!confirmed || confirmed.status !== 'success') {
           throw new SaleRejection(400, 'M-Pesa payment not confirmed. Please wait for payment confirmation before recording the sale.');
         }
-        if (!Number.isFinite(confirmed.amount) || Math.round(confirmed.amount * 100) < Math.round(totalAmount * 100)) {
-          throw new SaleRejection(400, 'The confirmed M-Pesa payment does not cover this sale total.', 'PAYMENT_AMOUNT_INSUFFICIENT');
+        const canonical = paymentIntentExpectedFingerprint
+          ? { fingerprint: paymentIntentExpectedFingerprint }
+          : { fingerprint: fingerprintResolvedSale({ shop, saleItems, totalAmount }) };
+        if (confirmed.paymentIntentFingerprint !== canonical.fingerprint) {
+          throw new SaleRejection(400, 'The payment intent does not match this sale basket.', 'PAYMENT_INTENT_MISMATCH');
+        }
+        if (!sameMinorAmount(confirmed.amount, totalAmount)) {
+          throw new SaleRejection(400, 'The confirmed M-Pesa payment amount does not exactly match this sale total.', 'PAYMENT_AMOUNT_MISMATCH');
         }
       }
 
@@ -291,6 +349,8 @@ export const createSaleTransaction = async ({
         ...(saleCustomer ? { customer: saleCustomer._id, customerName: saleCustomer.name } : {}),
         ...(activeShift ? { shift: activeShift._id } : {}),
         ...(mpesaTx ? { mpesaTransactionId: mpesaTx._id } : {}),
+        ...(mpesaTx ? { paymentIntentId: mpesaTx.paymentIntentId } : {}),
+        ...(mpesaTx ? { paymentIntentFingerprint: mpesaTx.paymentIntentFingerprint } : {}),
         ...(receipt ? {
           mpesaReceiptNumber: receipt,
           mpesaVerificationStatus: mpesaTx ? 'verified' : 'unverified',
@@ -324,7 +384,16 @@ export const createSaleTransaction = async ({
       // not a second sale for the same payment.
       if (mpesaTx) {
         const claimed = await MpesaTransaction.findOneAndUpdate(
-          { _id: mpesaTx._id, shop, status: 'success', saleId: null },
+          {
+            _id: mpesaTx._id,
+            shop,
+            requestedBy: user._id,
+            paymentIntentId: mpesaPaymentIntentId,
+            paymentIntentFingerprint: mpesaTx.paymentIntentFingerprint,
+            paymentIntentExpiresAt: { $gt: new Date() },
+            status: 'success',
+            saleId: null,
+          },
           { $set: { saleId: sale._id } },
           { session },
         );

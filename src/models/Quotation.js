@@ -9,6 +9,15 @@ const quotationItemSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Product',
   },
+  // Selected variant for a configurable catalog line. Priced from the variant
+  // at quote time and passed back to the pricing engine at conversion time.
+  variantId: {
+    type: mongoose.Schema.Types.ObjectId,
+  },
+  variantName: {
+    type: String,
+    trim: true,
+  },
   name: {
     type: String,
     required: true,

@@ -22,6 +22,8 @@ export const createSaleSchema = Joi.object({
   paymentMethod: methodKey.required(),
   // For M-Pesa sales: links the confirmed STK Push transaction to this sale
   mpesaTransactionId: Joi.string().optional(),
+  mpesaPaymentIntentId: Joi.string().trim().max(128).optional(),
+  mpesaPaymentIntentFingerprint: Joi.string().trim().max(2048).optional(),
   // Offline fallback: receipt code staff typed from the customer's
   // confirmation SMS. validate() runs with stripUnknown, so this MUST be
   // declared here or it silently never reaches the controller.

@@ -9,7 +9,6 @@ import PushCampaign from '../models/PushCampaign.js';
 import { sendPushToUser } from '../utils/push.js';
 import { sendEmail } from '../utils/email.js';
 import { renderSubscriptionEmail, SUBSCRIPTION_UNSUBSCRIBE_MAILTO } from '../utils/emailTemplates.js';
-import { getDepletionAnalytics } from '../services/depletionService.js';
 import { generateDailySummary } from '../services/dailySummaryService.js';
 import { dueReminder } from '../services/subscriptionPricingService.js';
 import { detectSalesAnomaly } from '../services/intelligence/salesAnomalyService.js';
@@ -29,12 +28,29 @@ import Customer from '../models/Customer.js';
 import CreditTransaction from '../models/CreditTransaction.js';
 import { DEBT_TX_TYPES, daysOverdue, money } from '../constants/credit.js';
 import { recomputeCustomerCredit } from '../services/creditService.js';
+import {
+  getShopNotificationContext,
+  notifyShopEvent,
+} from '../services/notificationSettingsService.js';
+import {
+  notificationDedupeKey,
+  recordNotificationLog,
+  runInventoryAlertSweep,
+} from '../services/inventoryAlertService.js';
+import {
+  addCalendarDays,
+  localDateString,
+} from '../utils/timezones.js';
+import {
+  SUMMARY_CATCH_UP_WINDOW_DAYS,
+  isSummaryLogCompleted,
+  planDailySummaryDates,
+} from '../services/dailySummaryScheduler.js';
+import { retryNotificationDeliveries } from '../services/notificationDeliveryService.js';
 
 /** "12 Sep" — short enough for a push body, unambiguous for a due date. */
 const formatDueDate = (date) =>
   new Date(date).toLocaleDateString('en-KE', { day: 'numeric', month: 'short' });
-
-const STOCKOUT_CRITICAL_DAYS = 3;
 
 let warnedMissingCronSecret = false;
 
@@ -89,11 +105,18 @@ export const dailySalesCheck = async (req, res) => {
       const title = direction === 'high' ? '📈 Sales are unusually high today' : '📉 Sales are unusually low today';
       const body = `Today's sales are ${Math.abs(pctDiff)}% ${direction === 'high' ? 'above' : 'below'} your usual average.`;
 
-      const owners = await User.find({ shop: shop._id, role: 'owner' });
-      for (const owner of owners) {
-        await sendPushToUser(owner, { title, body, data: { type: 'daily_sales_anomaly' } });
-      }
-      await NotificationLog.create({ shop: shop._id, type: 'daily_sales_anomaly', key: todayStr });
+      const dedupeKey = notificationDedupeKey('daily_sales_anomaly', todayStr);
+      const result = await notifyShopEvent({
+        shopId: shop._id,
+        eventKey: 'daily_sales_anomaly',
+        title,
+        body,
+        data: { type: 'daily_sales_anomaly' },
+        dedupeKey,
+      });
+      if (result.failed) throw new Error('sales anomaly notification delivery failed');
+      if (result.skipped) continue;
+      await recordNotificationLog({ shop: shop._id, type: 'daily_sales_anomaly', key: todayStr });
       notified.push({ shop: shop._id, z, todayTotal, avg });
     } catch (err) {
       console.error('[cron] daily sales check failed for shop', String(shop._id), err.message);
@@ -120,39 +143,18 @@ export const depletionAlerts = async (req, res) => {
   // the paywall for every route, so a depletion alert would just push them
   // to a screen they can't open.
   const shops = await filterShopsWithActiveAccess(await Shop.find({ isActive: true }), platform.gracePeriodDays);
-  const notified = [];
-  const failed = [];
   const todayStr = new Date().toISOString().slice(0, 10);
+  const { notified, failed, lowStockNotified } = await runInventoryAlertSweep({ shops, todayStr });
 
-  for (const shop of shops) {
-    // One failing shop must not sink the whole batch — record and move on;
-    // the next run regenerates it.
-    try {
-      const analytics = await getDepletionAnalytics(shop._id, { windowDays: 30 });
-      const critical = analytics.items.filter((i) => i.daysUntilStockout != null && i.daysUntilStockout <= STOCKOUT_CRITICAL_DAYS);
-      if (critical.length === 0) continue;
-
-      const alreadySent = await NotificationLog.findOne({ shop: shop._id, type: 'depletion_alert', key: todayStr });
-      if (alreadySent) continue;
-
-      const names = critical.slice(0, 3).map((c) => c.name).join(', ');
-      const extra = critical.length > 3 ? ` and ${critical.length - 3} more` : '';
-      const title = `⚠️ ${critical.length} product${critical.length === 1 ? '' : 's'} running low`;
-      const body = `${names}${extra} will run out within ${STOCKOUT_CRITICAL_DAYS} days at current sales pace.`;
-
-      const owners = await User.find({ shop: shop._id, role: 'owner' });
-      for (const owner of owners) {
-        await sendPushToUser(owner, { title, body, data: { type: 'depletion_alert' } });
-      }
-      await NotificationLog.create({ shop: shop._id, type: 'depletion_alert', key: todayStr });
-      notified.push({ shop: shop._id, count: critical.length });
-    } catch (err) {
-      console.error('[cron] depletion alerts failed for shop', String(shop._id), err.message);
-      failed.push(String(shop._id));
-    }
-  }
-
-  res.json({ success: true, processed: shops.length, notified: notified.length, failed, results: notified });
+  res.json({
+    success: true,
+    processed: shops.length,
+    notified: notified.length,
+    failed,
+    results: notified,
+    lowStockNotified: lowStockNotified.length,
+    lowStockResults: lowStockNotified,
+  });
 };
 
 /**
@@ -161,20 +163,58 @@ export const depletionAlerts = async (req, res) => {
  * daily via Vercel Cron at business close; idempotent per (shop, day) via
  * NotificationLog, and the summary itself upserts so re-runs only refresh it.
  */
+const formatSummaryBody = (summary, sections = {}) => {
+  const t = summary.totals;
+  const parts = [];
+  if (sections.sales !== false) {
+    parts.push(`${t.revenue.toFixed(0)} revenue`, `${t.transactions} sales`);
+  }
+  if (sections.payments !== false) {
+    parts.push(`cash ${summary.byMethod.cash?.total?.toFixed(0) ?? 0} · M-PESA ${summary.byMethod.mpesa?.total?.toFixed(0) ?? 0}`);
+  }
+  if (sections.discountsRefunds !== false) {
+    if ((t.discounts ?? 0) > 0) parts.push(`discounts ${Number(t.discounts).toFixed(0)}`);
+    if ((summary.refunds?.count ?? 0) > 0) parts.push(`refunds ${summary.refunds.count} (${(summary.refunds.total ?? 0).toFixed(0)})`);
+    if ((summary.voids?.count ?? 0) > 0) parts.push(`voids ${summary.voids.count}`);
+  }
+  if (sections.inventoryAlerts !== false) {
+    if (summary.shifts?.totalDiscrepancy) {
+      parts.push(`drawer ${summary.shifts.totalDiscrepancy > 0 ? 'over' : 'short'} ${Math.abs(summary.shifts.totalDiscrepancy).toFixed(0)}`);
+    }
+    if (summary.inventory?.negativeStockAlertsEnabled !== false && summary.inventory?.negativeStockCount > 0) {
+      parts.push(`${summary.inventory.negativeStockCount} oversold item${summary.inventory.negativeStockCount === 1 ? '' : 's'}`);
+    }
+    if (summary.inventory?.lowStockCount > 0) {
+      parts.push(`${summary.inventory.lowStockCount} low-stock item${summary.inventory.lowStockCount === 1 ? '' : 's'}`);
+    }
+  }
+  if (sections.purchasing !== false && (summary.purchasing?.count ?? 0) > 0) {
+    parts.push(`${summary.purchasing.count} purchase${summary.purchasing.count === 1 ? '' : 's'} (${(summary.purchasing.totalAmount ?? 0).toFixed(0)})`);
+  }
+  if (sections.topProducts !== false && summary.bestSellers?.[0]) {
+    parts.push(`top: ${summary.bestSellers[0].name}`);
+  }
+  if (parts.length === 0) {
+    // Even with every optional section off, a summary push must say something.
+    parts.push(`${t.revenue.toFixed(0)} revenue`, `${t.transactions} sales`);
+  }
+  return parts.join(' · ');
+};
+
 export const dailyBusinessSummary = async (req, res) => {
   if (!verifyCronSecret(req)) {
     return res.status(401).json({ success: false, message: 'Unauthorized' });
   }
 
   const platform = await PlatformConfig.get();
-  // Same reasoning as dailySalesCheck: a locked shop's owner is funneled to
-  // the paywall for every route, so a summary push would just point them at
-  // a screen they can't open.
+  // All active shops with access are considered; each shop's own notification
+  // settings decide whether daily summaries are enabled (legacy shops with no
+  // settings row still inherit the previous shiftManagementEnabled default).
   const shops = await filterShopsWithActiveAccess(
-    await Shop.find({ isActive: true, shiftManagementEnabled: true }),
+    await Shop.find({ isActive: true }),
     platform.gracePeriodDays,
   );
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const now = new Date();
   const notified = [];
   const failed = [];
 
@@ -182,36 +222,124 @@ export const dailyBusinessSummary = async (req, res) => {
     // One failing shop must not sink the whole batch — record and move on;
     // the next run (or an on-demand GET) regenerates it.
     try {
-      const summary = await generateDailySummary(shop._id, todayStr);
+      const context = await getShopNotificationContext(shop._id, { bypassCache: true });
+      const summarySettings = context.settings.dailySummary;
+      if (!summarySettings.enabled) continue;
 
-      const alreadySent = await NotificationLog.findOne({ shop: shop._id, type: 'daily_summary', key: todayStr });
-      if (alreadySent) continue;
+      const timeZone = summarySettings.timezone;
+      const todayLocal = localDateString(now, timeZone);
+      const lookbackStart = addCalendarDays(todayLocal, -(SUMMARY_CATCH_UP_WINDOW_DAYS + 1));
+      const logs = await NotificationLog.find({
+        shop: shop._id,
+        type: 'daily_summary',
+        key: { $gte: lookbackStart, $lte: addCalendarDays(todayLocal, 1) },
+      }).select('key status attempts').lean();
+      const completedDates = new Set((logs ?? []).filter(isSummaryLogCompleted).map((log) => log.key));
 
-      const t = summary.totals;
-      const title = `📊 ${shop.name} — today's summary is ready`;
-      const parts = [
-        `${t.revenue.toFixed(0)} revenue`,
-        `${t.transactions} sales`,
-        `cash ${summary.byMethod.cash?.total?.toFixed(0) ?? 0} · M-PESA ${summary.byMethod.mpesa?.total?.toFixed(0) ?? 0}`,
-      ];
-      if (summary.shifts.totalDiscrepancy !== 0) {
-        parts.push(`drawer ${summary.shifts.totalDiscrepancy > 0 ? 'over' : 'short'} ${Math.abs(summary.shifts.totalDiscrepancy).toFixed(0)}`);
+      const plan = planDailySummaryDates({
+        now,
+        timeZone,
+        scheduledTime: summarySettings.time,
+        enabledAt: summarySettings.enabledAt,
+        completedDates,
+        maxLookbackDays: SUMMARY_CATCH_UP_WINDOW_DAYS,
+      });
+      if (plan.dates.length === 0) continue;
+
+      for (const targetDate of plan.dates) {
+        let logDoc = null;
+        try {
+          const existing = await NotificationLog.findOne({ shop: shop._id, type: 'daily_summary', key: targetDate });
+          if (existing && isSummaryLogCompleted(existing)) continue;
+
+          // Claim the run as pending BEFORE generation/delivery. A crash
+          // mid-run leaves a pending row that the next run retries for the
+          // same business date; unique {shop,type,key} prevents a parallel run
+          // from claiming the same date.
+          if (existing) {
+            logDoc = existing;
+            logDoc.status = 'pending';
+            logDoc.attempts = (logDoc.attempts ?? 1) + 1;
+            logDoc.lastAttemptAt = now;
+            await logDoc.save();
+          } else {
+            logDoc = await NotificationLog.create({
+              shop: shop._id,
+              type: 'daily_summary',
+              key: targetDate,
+              status: 'pending',
+              attempts: 1,
+              lastAttemptAt: now,
+            });
+          }
+
+          const summary = await generateDailySummary(shop._id, targetDate, { timeZone });
+          const t = summary.totals;
+          const isToday = targetDate === todayLocal;
+          const title = `📊 ${shop.name} — ${isToday ? "today's" : `${targetDate} `}summary is ready`;
+          const body = formatSummaryBody(summary, summarySettings.sections);
+
+          const dedupeKey = notificationDedupeKey('daily_summary', targetDate);
+          const result = await notifyShopEvent({
+            shopId: shop._id,
+            eventKey: 'daily_summary',
+            title,
+            body,
+            data: { type: 'daily_summary', date: targetDate },
+            dedupeKey,
+          });
+          if (result.failed) throw new Error('daily summary notification delivery failed');
+          if (result.skipped) throw new Error(`daily summary skipped: ${result.reason ?? 'disabled'}`);
+          if ((result.recipients ?? 0) === 0) throw new Error('No eligible recipients for daily summary');
+
+          logDoc.status = 'sent';
+          logDoc.lastError = null;
+          await logDoc.save();
+          notified.push({ shop: shop._id, businessDate: targetDate, revenue: t.revenue });
+        } catch (err) {
+          if (logDoc) {
+            logDoc.status = 'failed';
+            logDoc.lastError = String(err.message ?? 'daily summary failed').slice(0, 240);
+            await logDoc.save().catch(() => {});
+          } else {
+            // Claim row creation raced another invocation; that invocation owns it.
+            if (err?.code !== 11000) {
+              console.error('[cron] daily summary failed for shop', String(shop._id), targetDate, err.message);
+              failed.push(String(shop._id));
+            }
+            continue;
+          }
+          console.error('[cron] daily summary failed for shop', String(shop._id), targetDate, err.message);
+          failed.push(String(shop._id));
+        }
       }
-      const body = parts.join(' · ');
-
-      const owners = await User.find({ shop: shop._id, role: 'owner' });
-      for (const owner of owners) {
-        await sendPushToUser(owner, { title, body, data: { type: 'daily_summary', date: todayStr } });
-      }
-      await NotificationLog.create({ shop: shop._id, type: 'daily_summary', key: todayStr });
-      notified.push({ shop: shop._id, revenue: t.revenue });
     } catch (err) {
       console.error('[cron] daily summary failed for shop', String(shop._id), err.message);
       failed.push(String(shop._id));
     }
   }
 
-  res.json({ success: true, processed: shops.length, notified: notified.length, failed, results: notified });
+  // Piggyback delivery maintenance (quiet-hours deferred + failed pushes) on
+  // this cron. Run this endpoint more frequently than once a day (external
+  // scheduler/QStash) to honour arbitrary owner delivery times and timely
+  // push retries; the daily Vercel fallback still processes overdue backlog.
+  let deliveryRetry = null;
+  try {
+    deliveryRetry = await retryNotificationDeliveries({ now });
+  } catch (err) {
+    console.error('[cron] notification delivery retry failed', err.message);
+  }
+
+  res.json({ success: true, processed: shops.length, notified: notified.length, failed, results: notified, deliveryRetry });
+};
+
+/** GET /cron/notification-delivery-retry — retries deferred/failed push deliveries. */
+export const notificationDeliveryRetry = async (req, res) => {
+  if (!verifyCronSecret(req)) {
+    return res.status(401).json({ success: false, message: 'Unauthorized' });
+  }
+  const result = await retryNotificationDeliveries({ now: new Date() });
+  res.json({ success: true, ...result });
 };
 
 /**
@@ -285,16 +413,21 @@ export const subscriptionReminders = async (req, res) => {
         body = `Your ${what} ends in ${days} day${days === 1 ? '' : 's'}. Renew with M-PESA in a minute to keep your shop running.`;
       }
 
-      const owners = await User.find({ shop: subscription.shop, role: 'owner', isActive: true });
-      for (const owner of owners) {
-        await sendPushToUser(owner, {
-          title,
-          body: due.kind === 'grace'
-            ? `Your ${what} has ended. New transactions will pause when the grace period ends.`
-            : `Your DuQana ${what} is ending soon.`,
-          data: { type: 'subscription_reminder', kind: due.kind },
-        });
+      // Push + inbox are resolved through shop notification settings. Emails
+      // remain per-owner below (best-effort, independent of push delivery).
+      await notifyShopEvent({
+        shopId: subscription.shop,
+        eventKey: 'subscription_reminder',
+        title,
+        body: due.kind === 'grace'
+          ? `Your ${what} has ended. New transactions will pause when the grace period ends.`
+          : `Your DuQana ${what} is ending soon.`,
+        data: { type: 'subscription_reminder', kind: due.kind },
+        dedupeKey: notificationDedupeKey('subscription_reminder', due.dedupeKey),
+      }).catch((err) => console.error('[cron] subscription push failed:', err.message));
 
+      const owners = await User.find({ shop: subscription.shop, role: 'owner', isActive: { $ne: false } });
+      for (const owner of owners) {
         // Best-effort: push + inbox above already succeeded independently, so a
         // slow/flaky mail host (documented ~26-27s response times) must not
         // fail the whole reminder for this shop. The failure is still tracked
@@ -592,14 +725,15 @@ export const creditOverdueSweep = async (req, res) => {
           + `${names.length > 3 ? ` and ${names.length - 3} more` : ''}.`;
       }
 
-      const owners = await User.find({ shop: shopId, role: 'owner' });
-      for (const owner of owners) {
-        await sendPushToUser(owner, {
-          title,
-          body,
-          data: { type: 'credit_overdue' },
-        }).catch((err) => console.error('[cron] credit overdue push failed:', err.message));
-      }
+      const dedupeKey = notificationDedupeKey('credit_overdue', ids.map(String).sort().join(','));
+      await notifyShopEvent({
+        shopId,
+        eventKey: 'credit_overdue',
+        title,
+        body,
+        data: { type: 'credit_overdue' },
+        dedupeKey,
+      }).catch((err) => console.error('[cron] credit overdue push failed:', err.message));
 
       // Written after the push, one row per debt. insertMany with ordered:false
       // so a row that raced in from a concurrent run (unique index on

@@ -834,7 +834,10 @@ test('convertQuotation: converts to a credit sale when make_credit_sale is also 
 
   const req = makeReq({
     permissions: ['convert_quotation_to_sale', 'make_credit_sale'],
-    shop: { creditSettings: { enabled: true, defaultCreditLimit: 3000, defaultCollectionPeriodDays: 7, productPolicy: 'ALL_PRODUCTS', overduePolicy: 'BLOCK' } },
+    shop: {
+      paymentMethods: [{ key: 'cash', enabled: true }, { key: 'credit', enabled: true }],
+      creditSettings: { enabled: true, defaultCreditLimit: 3000, defaultCollectionPeriodDays: 7, productPolicy: 'ALL_PRODUCTS', overduePolicy: 'BLOCK' },
+    },
     params: { id: 'q1' },
     body: { paymentMethod: 'credit' },
   });
@@ -907,4 +910,285 @@ test('convertQuotation: is idempotent — two sequential converts of the same qu
   assert.equal(second.statusCode, 400);
   assert.match(second.body.message, /already converted/);
   assert.equal(saleCreateCalls, 1, 'the duplicate request must not create a second Sale');
+});
+
+test('convertQuotation: blocks conversion when current pricing no longer matches the quotation total', async () => {
+  const q = draftQuotation({
+    total: 450,
+    items: [{ name: 'Haircut', quantity: 1, unitPrice: 500 }],
+  });
+  stubQuotationFindOne(q);
+  stubSession();
+  stubProductFindForSale();
+  stubSaleCustomer({ _id: CUSTOMER_ID, name: 'Jane' });
+  let saleCreateCalls = 0;
+  mock.method(Sale, 'create', async () => {
+    saleCreateCalls += 1;
+    throw new Error('Sale must not be created when the quotation total drifted');
+  });
+
+  const res = makeRes();
+  await convertQuotation(makeReq({ role: 'owner', params: { id: 'q1' }, body: { paymentMethod: 'cash' } }), res);
+
+  assert.equal(res.statusCode, 409);
+  assert.equal(res.body.code, 'QUOTATION_TOTAL_CHANGED');
+  assert.match(res.body.message, /no longer matches/i);
+  assert.equal(saleCreateCalls, 0, 'no financial writes before the mismatch is rejected');
+});
+
+// ── Variant quotations ───────────────────────────────────────────────────────
+
+const VARIANT_ID = '507f1f77bcf86cd799439067';
+const VARIANT2_ID = '507f1f77bcf86cd799439068';
+
+const configurableProduct = () => ({
+  _id: PRODUCT_ID,
+  name: 'Shirt',
+  productType: 'configurable',
+  sellingPrice: 0,
+  costPrice: 0,
+  variants: [
+    { _id: VARIANT_ID, name: 'Large', sellingPrice: 450, costPrice: 300, quantity: 4, lowStockAlert: 2 },
+    { _id: VARIANT2_ID, name: 'Small', sellingPrice: 400, costPrice: 280, quantity: 0, lowStockAlert: 2 },
+  ],
+});
+
+const configurableSaleProduct = ({ price = 450 } = {}) => {
+  const variants = [{
+    _id: VARIANT_ID, name: 'Large', sellingPrice: price, costPrice: 300, quantity: 4, lowStockAlert: 2,
+    commission: { enabled: false },
+  }];
+  variants.id = function findVariant(id) {
+    return this.find((v) => String(v._id) === String(id)) ?? null;
+  };
+  return {
+    _id: PRODUCT_ID,
+    name: 'Shirt',
+    productType: 'configurable',
+    sellingPrice: 0,
+    costPrice: 0,
+    quantity: 0,
+    trackInventory: false,
+    promotions: [],
+    variants,
+    save: async () => {},
+  };
+};
+
+const variantDraft = (overrides = {}) => draftQuotation({
+  items: [{
+    productId: PRODUCT_ID,
+    variantId: VARIANT_ID,
+    variantName: 'Large',
+    name: 'Shirt (Large)',
+    quantity: 1,
+    unitPrice: 450,
+    subtotal: 450,
+  }],
+  subtotal: 450,
+  total: 450,
+  ...overrides,
+});
+
+test('createQuotationSchema: variantId is accepted on catalog lines and forbidden on custom lines', () => {
+  const catalog = createQuotationSchema.validate({
+    customerId: CUSTOMER_ID,
+    items: [{ productId: PRODUCT_ID, variantId: VARIANT_ID, quantity: 1 }],
+    validUntil: '2026-12-01',
+  });
+  assert.equal(catalog.error, undefined);
+  assert.equal(catalog.value.items[0].variantId, VARIANT_ID);
+
+  const custom = createQuotationSchema.validate({
+    customerId: CUSTOMER_ID,
+    items: [{ name: 'Custom', variantId: VARIANT_ID, quantity: 1, unitPrice: 10 }],
+    validUntil: '2026-12-01',
+  });
+  assert.ok(custom.error);
+});
+
+test('createQuotation: prices a configurable line from the authoritative selected variant', async () => {
+  stubCustomerFindOne({ _id: CUSTOMER_ID, name: 'Jane' });
+  stubProductFind([configurableProduct()]);
+  let created;
+  mock.method(Quotation, 'create', async (doc) => {
+    created = doc;
+    return { ...doc, _id: 'q1', quoteNumber: 'QUO-2609-00001', toObject() { return { ...doc, _id: 'q1', quoteNumber: 'QUO-2609-00001' }; } };
+  });
+
+  const res = makeRes();
+  await createQuotation(makeReq({
+    role: 'owner',
+    body: {
+      customerId: CUSTOMER_ID,
+      items: [{ productId: PRODUCT_ID, variantId: VARIANT_ID, name: 'ignored', quantity: 2, unitPrice: 1 }],
+      validUntil: '2026-12-01',
+    },
+  }), res);
+
+  assert.equal(res.statusCode, 201, JSON.stringify(res.body));
+  assert.equal(res.body.data.total, 900);
+  assert.equal(created.items[0].name, 'Shirt (Large)');
+  assert.equal(created.items[0].unitPrice, 450);
+  assert.equal(created.items[0].subtotal, 900);
+  assert.equal(String(created.items[0].variantId), VARIANT_ID);
+  assert.equal(created.items[0].variantName, 'Large');
+});
+
+test('createQuotation: configurable line requires a known variant; variants are rejected on non-configurable products', async () => {
+  stubCustomerFindOne({ _id: CUSTOMER_ID, name: 'Jane' });
+  stubProductFind([configurableProduct()]);
+  const missing = makeRes();
+  await createQuotation(makeReq({
+    role: 'owner',
+    body: { customerId: CUSTOMER_ID, items: [{ productId: PRODUCT_ID, quantity: 1 }], validUntil: '2026-12-01' },
+  }), missing);
+  assert.equal(missing.statusCode, 400);
+  assert.match(missing.body.message, /Select a variant for Shirt/i);
+
+  const unknown = makeRes();
+  await createQuotation(makeReq({
+    role: 'owner',
+    body: {
+      customerId: CUSTOMER_ID,
+      items: [{ productId: PRODUCT_ID, variantId: '507f1f77bcf86cd799439099', quantity: 1 }],
+      validUntil: '2026-12-01',
+    },
+  }), unknown);
+  assert.equal(unknown.statusCode, 400);
+  assert.match(unknown.body.message, /Variant not found for Shirt/i);
+
+  stubProductFind([{ _id: PRODUCT_ID, name: 'Haircut', productType: 'standard', sellingPrice: 300 }]);
+  const wrongType = makeRes();
+  await createQuotation(makeReq({
+    role: 'owner',
+    body: {
+      customerId: CUSTOMER_ID,
+      items: [{ productId: PRODUCT_ID, variantId: VARIANT_ID, quantity: 1 }],
+      validUntil: '2026-12-01',
+    },
+  }), wrongType);
+  assert.equal(wrongType.statusCode, 400);
+  assert.match(wrongType.body.message, /only applies to configurable/i);
+});
+
+test('convertQuotation: configurable quote converts with the selected variant and authoritative variant price', async () => {
+  const q = variantDraft();
+  stubQuotationFindOne(q);
+  stubSession();
+  stubProductFindForSale([configurableSaleProduct({ price: 450 })]);
+  stubSaleCustomer({ _id: CUSTOMER_ID, name: 'Jane' });
+  let created;
+  mock.method(Sale, 'create', async (docs) => {
+    created = docs[0];
+    return [{ ...created, _id: 'sale1', toObject: () => ({ ...created, _id: 'sale1' }) }];
+  });
+  mock.method(Quotation, 'findOneAndUpdate', async () => ({ ...q, status: 'converted', convertedSale: 'sale1' }));
+
+  const res = makeRes();
+  await convertQuotation(makeReq({ role: 'owner', params: { id: 'q1' }, body: { paymentMethod: 'cash' } }), res);
+
+  assert.equal(res.statusCode, 201, JSON.stringify(res.body));
+  assert.equal(created.totalAmount, 450);
+  assert.equal(created.items[0].productType, 'configurable');
+  assert.equal(String(created.items[0].variantId), VARIANT_ID);
+  assert.equal(created.items[0].variantName, 'Large');
+  assert.equal(created.items[0].unitPrice, 450);
+});
+
+test('PD-05: fractional weighted multi-line quotation rounds per line and converts/charges the same 0.76 total', async () => {
+  const weightedProduct = {
+    _id: PRODUCT_ID,
+    name: 'Sugar',
+    productType: 'weighted',
+    unitOfMeasure: 'kg',
+    sellingPrice: 1.15,
+    costPrice: 0.5,
+    quantity: 10,
+    trackInventory: true,
+    promotions: [],
+    save: async () => {},
+  };
+  stubCustomerFindOne({ _id: CUSTOMER_ID, name: 'Jane' });
+  stubProductFind([weightedProduct]);
+  let created;
+  mock.method(Quotation, 'create', async (doc) => {
+    created = doc;
+    return { ...doc, _id: 'q1', quoteNumber: 'QUO-2609-00001', toObject() { return { ...doc, _id: 'q1', quoteNumber: 'QUO-2609-00001' }; } };
+  });
+  const createRes = makeRes();
+  await createQuotation(makeReq({
+    role: 'owner',
+    body: {
+      customerId: CUSTOMER_ID,
+      items: [
+        { productId: PRODUCT_ID, quantity: 0.333 },
+        { productId: PRODUCT_ID, quantity: 0.333 },
+      ],
+      validUntil: '2026-12-01',
+    },
+  }), createRes);
+  assert.equal(createRes.statusCode, 201, JSON.stringify(createRes.body));
+  assert.deepEqual(created.items.map((item) => item.subtotal), [0.38, 0.38]);
+  assert.equal(created.subtotal, 0.76);
+  assert.equal(created.total, 0.76);
+  assert.equal(created.taxAmount, 0);
+
+  const draft = {
+    _id: 'q1', status: 'draft', customer: CUSTOMER_ID,
+    items: created.items, subtotal: 0.76, taxRate: 0, taxAmount: 0, total: 0.76,
+  };
+  stubQuotationFindOne(draft);
+  stubSession();
+  mock.restoreAll();
+  // Re-stub after restoreAll for the conversion path.
+  stubQuotationFindOne(draft);
+  stubSession();
+  stubProductFindForSale([{ ...weightedProduct }]);
+  stubSaleCustomer({ _id: CUSTOMER_ID, name: 'Jane' });
+  let saleDoc;
+  mock.method(Sale, 'create', async (docs) => {
+    saleDoc = docs[0];
+    return [{ ...saleDoc, _id: 'sale1', toObject: () => ({ ...saleDoc, _id: 'sale1' }) }];
+  });
+  mock.method(Quotation, 'findOneAndUpdate', async () => ({ ...draft, status: 'converted', convertedSale: 'sale1' }));
+
+  const convertRes = makeRes();
+  await convertQuotation(makeReq({ role: 'owner', params: { id: 'q1' }, body: { paymentMethod: 'cash' } }), convertRes);
+  assert.equal(convertRes.statusCode, 201, JSON.stringify(convertRes.body));
+  assert.deepEqual(saleDoc.items.map((item) => item.subtotal), [0.38, 0.38]);
+  assert.equal(saleDoc.totalAmount, 0.76);
+});
+
+test('convertQuotation: changed variant price is blocked by QUOTATION_TOTAL_CHANGED; deleted variant fails safely', async () => {
+  const q = variantDraft();
+  stubQuotationFindOne(q);
+  stubSession();
+  stubProductFindForSale([configurableSaleProduct({ price: 500 })]);
+  stubSaleCustomer({ _id: CUSTOMER_ID, name: 'Jane' });
+  let saleCreateCalls = 0;
+  mock.method(Sale, 'create', async () => {
+    saleCreateCalls += 1;
+    throw new Error('Sale must not be created on variant price drift');
+  });
+  const changedRes = makeRes();
+  await convertQuotation(makeReq({ role: 'owner', params: { id: 'q1' }, body: { paymentMethod: 'cash' } }), changedRes);
+  assert.equal(changedRes.statusCode, 409);
+  assert.equal(changedRes.body.code, 'QUOTATION_TOTAL_CHANGED');
+  assert.equal(saleCreateCalls, 0);
+
+  mock.restoreAll();
+  stubQuotationFindOne(q);
+  stubSession();
+  const removedProduct = configurableSaleProduct();
+  removedProduct.variants = [];
+  removedProduct.variants.id = () => null;
+  stubProductFindForSale([removedProduct]);
+  stubSaleCustomer({ _id: CUSTOMER_ID, name: 'Jane' });
+  mock.method(Sale, 'create', async () => { saleCreateCalls += 1; });
+  const removedRes = makeRes();
+  await convertQuotation(makeReq({ role: 'owner', params: { id: 'q1' }, body: { paymentMethod: 'cash' } }), removedRes);
+  assert.equal(removedRes.statusCode, 400);
+  assert.match(removedRes.body.message, /Variant not found for Shirt/i);
+  assert.equal(saleCreateCalls, 0);
 });

@@ -16,14 +16,14 @@ export const refresh = async (req, res) => {
     const { userId, refreshToken, sessionId } = await rotateRefreshToken(req.body?.refreshToken);
 
     // Deactivated / deleted accounts must not be able to mint access tokens.
-    const user = await User.findById(userId).select('isActive');
+    const user = await User.findById(userId).select('isActive accessVersion');
     if (!user || !user.isActive) {
       return res.status(401).json({ success: false, message: 'Account is no longer active.' });
     }
 
     res.json({
       success: true,
-      data: { token: generateToken(userId, sessionId), refreshToken },
+      data: { token: generateToken(userId, sessionId), refreshToken, accessVersion: user.accessVersion ?? 0 },
     });
   } catch (err) {
     if (err instanceof RefreshTokenError) {

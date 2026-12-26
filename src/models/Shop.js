@@ -7,6 +7,18 @@ import {
   MAX_COLLECTION_PERIOD_DAYS,
   MAX_CREDIT_LIMIT,
 } from '../constants/credit.js';
+import {
+  PURCHASE_COST_ALLOCATION_METHODS,
+  SHOP_CONFIG_DEFAULTS,
+  SHOP_CONFIG_FIELDS,
+} from '../constants/shopConfig.js';
+
+// Defaults belong to newly created shops only. Existing documents missing a
+// configuration path stay missing on disk and are resolved at read time, so an
+// unrelated save cannot silently persist a default over legacy data.
+const defaultForNewShop = (value) => function shopConfigDefaultForNewDocument() {
+  return this.isNew ? value : undefined;
+};
 
 // Customer credit ("deni"), owner-controlled. Read it through
 // resolveCreditSettings(), never straight off the document — lean() reads skip
@@ -137,6 +149,38 @@ const shopSchema = new mongoose.Schema({
     trim: true,
     maxlength: 200,
   },
+  accentColor: {
+    type: String,
+    enum: ['#0F766E', '#2563EB', '#15803D', '#B7791F', '#7C3AED', '#BE3455'],
+    default: '#0F766E',
+  },
+  // Owner-controlled feature flags. Defaults apply only to new shops; legacy
+  // missing values are resolved by constants/shopConfig.js on read.
+  purchasingEnabled: {
+    type: Boolean,
+    enum: [true, false],
+    default: defaultForNewShop(SHOP_CONFIG_DEFAULTS.purchasingEnabled),
+  },
+  shiftManagementEnabled: {
+    type: Boolean,
+    enum: [true, false],
+    default: defaultForNewShop(SHOP_CONFIG_DEFAULTS.shiftManagementEnabled),
+  },
+  showStaffCommission: {
+    type: Boolean,
+    enum: [true, false],
+    default: defaultForNewShop(SHOP_CONFIG_DEFAULTS.showStaffCommission),
+  },
+  purchaseCostAllocationMethod: {
+    type: String,
+    enum: PURCHASE_COST_ALLOCATION_METHODS,
+    default: defaultForNewShop(SHOP_CONFIG_DEFAULTS.purchaseCostAllocationMethod),
+  },
+  negativeStockAlertsEnabled: {
+    type: Boolean,
+    enum: [true, false],
+    default: defaultForNewShop(SHOP_CONFIG_DEFAULTS.negativeStockAlertsEnabled),
+  },
   // Monotonic quote-number counter for this shop, bumped atomically by
   // Quotation's pre-save hook via $inc. Same per-shop pattern as invoiceSeq
   // below — see quoteNumberService.js for why.
@@ -256,5 +300,15 @@ const shopSchema = new mongoose.Schema({
     default: () => ({ ...DEFAULT_CREDIT_SETTINGS }),
   },
 }, { timestamps: true });
+
+// Only explicitly changed configuration paths may be written on an existing
+// shop. Unmodified legacy paths (valid, missing, or invalid) are left exactly
+// as stored instead of being rewritten with cast/default values.
+shopSchema.pre('save', function preserveLegacyShopConfig() {
+  if (this.isNew) return;
+  for (const field of SHOP_CONFIG_FIELDS) {
+    if (!this.isModified(field)) this.$ignore(field);
+  }
+});
 
 export default mongoose.model('Shop', shopSchema);

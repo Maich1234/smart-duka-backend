@@ -2,6 +2,7 @@ import Sale from '../models/Sale.js';
 import Rating from '../models/Rating.js';
 import Expense from '../models/Expense.js';
 import { getSalesTrendSeries } from '../services/salesTrendService.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
 
 export const getSalesReport = async (req, res) => {
   const period = ['daily', 'weekly', 'monthly'].includes(req.query.period) ? req.query.period : 'daily';
@@ -25,8 +26,16 @@ export const getSalesReport = async (req, res) => {
   const currentPeriodSales = await Sale.find({
     shop: req.user.shop._id,
     status: { $nin: ['voided', 'refunded'] },
+    ...confirmedPaymentMatch,
     createdAt: { $gte: currentBucket.start, $lt: currentBucket.end },
-  }).select('totalAmount paymentMethod items createdAt staff').populate('staff', 'name');
+  }).select('totalAmount paymentMethod items createdAt staff mpesaVerificationStatus').populate('staff', 'name');
+  const pendingMpesaSales = await Sale.find({
+    shop: req.user.shop._id,
+    status: { $nin: ['voided', 'refunded'] },
+    paymentMethod: 'mpesa',
+    mpesaVerificationStatus: { $ne: 'verified' },
+    createdAt: { $gte: currentBucket.start, $lt: currentBucket.end },
+  }).select('totalAmount');
 
   const summary = currentPeriodSales.reduce(
     (acc, sale) => ({
@@ -37,6 +46,8 @@ export const getSalesReport = async (req, res) => {
     }),
     { totalRevenue: 0, totalTransactions: 0, cashTotal: 0, mpesaTotal: 0 }
   );
+  summary.pendingMpesaTotal = pendingMpesaSales.reduce((sum, sale) => sum + sale.totalAmount, 0);
+  summary.pendingMpesaTransactions = pendingMpesaSales.length;
   summary.averageSale = summary.totalTransactions > 0
     ? summary.totalRevenue / summary.totalTransactions
     : 0;

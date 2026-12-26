@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import Sale from '../../models/Sale.js';
+import { confirmedPaymentMatch } from '../../utils/paymentAccounting.js';
 
 const REVENUE_STATUSES = ['completed', 'refund_pending'];
 const DEFAULT_WINDOW_DAYS = 30;
@@ -30,7 +31,7 @@ export const getStaffPerformance = async (shopId, { startDate, endDate, range } 
   const createdAt = range ? { $gte: start, $lt: end } : { $gte: start, $lte: end };
 
   const staffAgg = await Sale.aggregate([
-    { $match: { shop, status: { $in: REVENUE_STATUSES }, createdAt } },
+    { $match: { shop, status: { $in: REVENUE_STATUSES }, createdAt, ...confirmedPaymentMatch } },
     {
       $group: {
         _id: '$staff',

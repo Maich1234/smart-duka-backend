@@ -59,13 +59,23 @@ export const PERMISSION_DEPENDENCIES = {
   view_all_credit: ['view_own_credit'],
 };
 
-/** Expands a permission list with every dependency it implies (deduplicated). */
+/** Expands a permission list with every dependency it implies, transitively (deduplicated). */
 export function withImpliedPermissions(permissions = []) {
   const result = new Set(permissions);
-  for (const perm of permissions) {
+  const queue = [...result];
+  while (queue.length > 0) {
+    const perm = queue.shift();
     for (const implied of PERMISSION_DEPENDENCIES[perm] ?? []) {
-      result.add(implied);
+      if (!result.has(implied)) {
+        result.add(implied);
+        queue.push(implied);
+      }
     }
   }
   return [...result];
+}
+
+/** Every permission implied by a single permission (excluding itself). */
+export function impliedPermissionsFor(permission) {
+  return withImpliedPermissions([permission]).filter((value) => value !== permission);
 }

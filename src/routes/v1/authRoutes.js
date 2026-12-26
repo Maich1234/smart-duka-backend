@@ -4,6 +4,7 @@ import {
   register,
   login,
   getProfile,
+  getAccessVersion,
   updateProfile,
   changePassword,
   forgotPassword,
@@ -104,6 +105,7 @@ router.post('/refresh', refreshLimiter, refresh);
 router.post('/logout', logout);
 
 router.get('/profile', protect, getProfile);
+router.get('/access-version', protect, getAccessVersion);
 router.put('/profile', protect, updateProfile);
 router.post('/contact-change/request', protect, contactChangeLimiter, validate(requestContactChangeSchema), requestContactChange);
 router.post('/contact-change/confirm', protect, contactChangeLimiter, validate(confirmContactChangeSchema), confirmContactChange);

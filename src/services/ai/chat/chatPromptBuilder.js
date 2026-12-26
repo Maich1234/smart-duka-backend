@@ -25,7 +25,6 @@ If the message is a greeting or doesn't need shop data or app guidance (e.g. "hi
 /** Base config for a new chat session — tool declarations + AUTO mode so a greeting doesn't force a pointless tool call. */
 export const buildChatConfig = () => ({
   systemInstruction: SYSTEM_INSTRUCTION,
-  temperature: 0.3,
   safetySettings: [
     HarmCategory.HARM_CATEGORY_HARASSMENT,
     HarmCategory.HARM_CATEGORY_HATE_SPEECH,

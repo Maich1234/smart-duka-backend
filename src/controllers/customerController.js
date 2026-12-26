@@ -3,6 +3,7 @@ import CreditTransaction from '../models/CreditTransaction.js';
 import Sale from '../models/Sale.js';
 import { parsePagination } from '../utils/pagination.js';
 import { escapeRegex } from '../utils/escapeRegex.js';
+import { permissionDenied } from '../utils/permissionResponses.js';
 import { logAudit } from '../services/auditLogService.js';
 import { resolveCreditSettings, money, MONEY_EPSILON } from '../constants/credit.js';
 import {
@@ -50,7 +51,7 @@ const shapeForViewer = (customer, settings, user, now) => {
 
 export const getCustomers = async (req, res) => {
   if (!canListCustomers(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -111,7 +112,7 @@ export const getCustomers = async (req, res) => {
  */
 export const getCustomerById = async (req, res) => {
   if (!canListCustomers(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;
@@ -167,7 +168,7 @@ export const createCustomer = async (req, res) => {
   // otherwise a new customer at the counter is a dead end. Setting their
   // limit is a separate, owner-only decision (below).
   if (req.user.role !== 'owner' && !canMakeCreditSale(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const { name, phone, email, notes, creditLimit } = req.body;
@@ -217,7 +218,7 @@ export const createCustomer = async (req, res) => {
 export const updateCustomer = async (req, res) => {
   const isOwner = req.user.role === 'owner';
   if (!isOwner && !canMakeCreditSale(req.user)) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const shop = req.user.shop._id;

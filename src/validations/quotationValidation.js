@@ -7,6 +7,13 @@ import Joi from 'joi';
 // createSaleSchema already treats unitPrice as an override.
 const quotationItemSchema = Joi.object({
   productId: Joi.string().hex().length(24).optional(),
+  // Optional on catalog lines, required at resolution time when the product is
+  // configurable (the parent has no meaningful standalone price).
+  variantId: Joi.string().hex().length(24).when('productId', {
+    is: Joi.exist(),
+    then: Joi.optional(),
+    otherwise: Joi.forbidden(),
+  }),
   name: Joi.string().trim().max(120).optional(),
   description: Joi.string().trim().max(300).allow('').optional(),
   // min(0.001), not positive() — matches the model's own floor exactly, so a

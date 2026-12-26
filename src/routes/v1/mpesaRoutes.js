@@ -53,7 +53,7 @@ const perCashier = checkoutLimit('mpesa-prompt-cashier', 20, req => String(req.u
 const perShop = checkoutLimit('mpesa-prompt-shop', 60, req => String(req.user.shop._id ?? req.user.shop));
 router.post('/initiate', protect, staffOrOwner, (req, res, next) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('record_sale')) {
-    return res.status(403).json({ success: false, message: 'Recording sales permission is required to send a payment prompt.' });
+    return res.status(403).json({ success: false, code: 'PERMISSION_DENIED', message: 'Recording sales permission is required to send a payment prompt.' });
   }
   next();
 }, requirePaidShop, perCashier, perShop, validate(initiateSTKPushSchema), initiatePayment);

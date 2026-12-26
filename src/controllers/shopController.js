@@ -9,10 +9,44 @@ import { generateShopReferralCode, generateStaffReferralCode } from '../utils/re
 import { PUBLIC_WEB_URL } from '../utils/publicWebUrl.js';
 import { AI_CONSENT_VERSION, hasAiEnabled } from '../middlewares/requireAiEnabled.js';
 import { logAudit } from '../services/auditLogService.js';
+import { inspectShopConfig, SHOP_CONFIG_FIELDS } from '../constants/shopConfig.js';
 
-/** The shape every shop-config response hands back. */
-const shopConfigPayload = (shop) => ({
-  ...shop.toObject(),
+// Deliberate staff-safe projection: only fields used for feature gating,
+// receipts/quotations, currency/tax display and credited-sale configuration.
+// Never include the owner, referrals, counters, consent metadata, contact email,
+// location fields or other internal Shop paths here.
+const STAFF_SHOP_CONFIG_FIELDS = [
+  '_id',
+  'name',
+  'phone',
+  'currency',
+  'taxRate',
+  'receiptThankYouNote',
+  'logoUrl',
+  'motto',
+  'barcodeScanningEnabled',
+  'paymentMethods',
+  'creditSettings',
+  'purchasingEnabled',
+  'shiftManagementEnabled',
+  'showStaffCommission',
+  'purchaseCostAllocationMethod',
+  'negativeStockAlertsEnabled',
+];
+
+const reportInvalidShopConfig = (shop, issues) => {
+  if (!issues.length) return;
+  // Aggregate field/reason only: never log stored values or shop contact data.
+  console.warn('[shop-config] invalid legacy configuration', {
+    shopId: String(shop?._id ?? ''),
+    issues,
+  });
+};
+
+/** The shape every owner shop-config response hands back. */
+const ownerShopConfigPayload = (shop, values) => ({
+  ...(typeof shop.toObject === 'function' ? shop.toObject() : shop),
+  ...values,
   aiEnabled: hasAiEnabled(shop),
   // Shops predating owner-defined till buttons have no list stored; hand back
   // the defaults so the client renders Cash + M-PESA instead of nothing.
@@ -22,19 +56,56 @@ const shopConfigPayload = (shop) => ({
   creditSettings: resolveCreditSettings(shop),
 });
 
+const staffShopConfigPayload = (shop, values) => {
+  const payload = ownerShopConfigPayload(shop, values);
+  return Object.fromEntries(
+    STAFF_SHOP_CONFIG_FIELDS.map((field) => [field, payload[field]]),
+  );
+};
+
+const shopConfigPayload = (shop, role) => {
+  const { values, issues } = inspectShopConfig(shop);
+  reportInvalidShopConfig(shop, issues);
+  return role === 'staff'
+    ? staffShopConfigPayload(shop, values)
+    : ownerShopConfigPayload(shop, values);
+};
+
+// Read the raw stored configuration values before Mongoose casting can mask an
+// invalid legacy type. The remaining fields are hydrated so ordinary schema
+// defaults (branding, payment methods, etc.) keep their existing response shape.
+const loadShopForConfig = async (shopId) => {
+  const query = Shop.findById(shopId);
+  if (query && typeof query.lean === 'function') {
+    const raw = await query.lean();
+    if (!raw) return null;
+    const rawConfig = {};
+    const rest = { ...raw };
+    for (const field of SHOP_CONFIG_FIELDS) {
+      if (Object.prototype.hasOwnProperty.call(raw, field)) rawConfig[field] = raw[field];
+      delete rest[field];
+    }
+    const hydratedRest = Shop.hydrate(rest);
+    return { ...hydratedRest.toObject(), ...rawConfig };
+  }
+  return query;
+};
+
 export const getShopConfig = async (req, res) => {
-  const shop = await Shop.findById(req.user.shop._id);
+  const shop = await loadShopForConfig(req.user.shop._id);
   if (!shop) return res.status(404).json({ success: false, message: 'Shop not found' });
-  res.json({ success: true, data: shopConfigPayload(shop) });
+  res.json({ success: true, data: shopConfigPayload(shop, req.user?.role) });
 };
 
 export const updateShopConfig = async (req, res) => {
-  const { name, address, phone, email, taxRate, country, currency, receiptThankYouNote, logoUrl, motto, shiftManagementEnabled, showStaffCommission, purchasingEnabled, purchaseCostAllocationMethod, barcodeScanningEnabled, quotationTemplate, paymentMethods, creditSettings } = req.body;
+  const { name, address, county, subCounty, phone, email, taxRate, country, currency, receiptThankYouNote, logoUrl, motto, accentColor, shiftManagementEnabled, showStaffCommission, purchasingEnabled, purchaseCostAllocationMethod, negativeStockAlertsEnabled, barcodeScanningEnabled, quotationTemplate, paymentMethods, creditSettings } = req.body;
   const shop = await Shop.findById(req.user.shop._id);
   if (!shop) return res.status(404).json({ success: false, message: 'Shop not found' });
 
   if (name !== undefined) shop.name = name;
   if (address !== undefined) shop.address = address;
+  if (county !== undefined) shop.county = county;
+  if (subCounty !== undefined) shop.subCounty = subCounty;
   if (phone !== undefined) shop.phone = phone;
   if (email !== undefined) shop.email = email;
   if (taxRate !== undefined) shop.taxRate = taxRate;
@@ -43,10 +114,12 @@ export const updateShopConfig = async (req, res) => {
   if (receiptThankYouNote !== undefined) shop.receiptThankYouNote = receiptThankYouNote;
   if (logoUrl !== undefined) shop.logoUrl = logoUrl;
   if (motto !== undefined) shop.motto = motto;
+  if (accentColor !== undefined) shop.accentColor = accentColor;
   if (shiftManagementEnabled !== undefined) shop.shiftManagementEnabled = shiftManagementEnabled;
   if (showStaffCommission !== undefined) shop.showStaffCommission = showStaffCommission;
   if (purchasingEnabled !== undefined) shop.purchasingEnabled = purchasingEnabled;
   if (purchaseCostAllocationMethod !== undefined) shop.purchaseCostAllocationMethod = purchaseCostAllocationMethod;
+  if (negativeStockAlertsEnabled !== undefined) shop.negativeStockAlertsEnabled = negativeStockAlertsEnabled;
   if (barcodeScanningEnabled !== undefined) shop.barcodeScanningEnabled = barcodeScanningEnabled;
   if (quotationTemplate !== undefined) shop.quotationTemplate = quotationTemplate;
   // Sent whole, stored whole — array position is the till's button order.
@@ -78,7 +151,8 @@ export const updateShopConfig = async (req, res) => {
     });
   }
 
-  res.json({ success: true, data: shopConfigPayload(shop) });
+  const persistedShop = await loadShopForConfig(req.user.shop._id);
+  res.json({ success: true, data: shopConfigPayload(persistedShop ?? shop, req.user?.role) });
 };
 
 export const updateAiConsent = async (req, res) => {

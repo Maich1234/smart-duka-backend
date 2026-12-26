@@ -4,6 +4,7 @@ import Product from '../models/Product.js';
 import Asset, { LIVE_ASSET_MATCH } from '../models/Asset.js';
 import { resolveRange } from '../utils/dateRanges.js';
 import { getInventoryValuation } from './inventoryValuationService.js';
+import { confirmedPaymentMatch } from '../utils/paymentAccounting.js';
 
 /**
  * The owner's business overview: what the shop owns, what it is roughly
@@ -205,7 +206,7 @@ export async function getCapitalPosition(shopId) {
 export async function getCustomLineRevenue(shopId, { start, end }) {
   const shop = new mongoose.Types.ObjectId(String(shopId));
   const [row] = await Sale.aggregate([
-    { $match: { shop, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lt: end } } },
+    { $match: { shop, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lt: end }, ...confirmedPaymentMatch } },
     { $unwind: '$items' },
     { $match: { 'items.productId': null } },
     { $group: { _id: null, total: { $sum: '$items.subtotal' } } },
@@ -247,7 +248,7 @@ export function buildTrendBuckets(start, end) {
  */
 export async function getSalesSummary(shopId, { start, end, includeSeries = true }) {
   const shop = new mongoose.Types.ObjectId(String(shopId));
-  const match = { shop, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lt: end } };
+  const match = { shop, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lt: end }, ...confirmedPaymentMatch };
   const { buckets } = includeSeries ? buildTrendBuckets(start, end) : { buckets: [] };
   const boundaries = [...buckets.map((b) => b.start), end];
 
@@ -367,7 +368,7 @@ export async function getProductPerformance(shopId, { start, end, sort = 'most_s
       $unionWith: {
         coll: 'sales',
         pipeline: [
-          { $match: { shop, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lt: end } } },
+          { $match: { shop, status: { $in: REVENUE_STATUSES }, createdAt: { $gte: start, $lt: end }, ...confirmedPaymentMatch } },
           { $unwind: '$items' },
           // A custom/service line (no catalogue product) has no productId to
           // report performance against — without this, every such line across

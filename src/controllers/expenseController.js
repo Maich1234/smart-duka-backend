@@ -2,10 +2,11 @@ import Expense from '../models/Expense.js';
 import { getActiveShift } from '../services/shiftService.js';
 import { parsePagination } from '../utils/pagination.js';
 import { getExpenseSummaryData } from '../services/expenseSummaryService.js';
+import { permissionDenied } from '../utils/permissionResponses.js';
 
 export const getExpenses = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('manage_expenses')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const { category, startDate, endDate } = req.query;
@@ -41,7 +42,7 @@ export const getExpenses = async (req, res) => {
 
 export const getExpenseSummary = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('manage_expenses')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const { startDate, endDate } = req.query;
@@ -52,7 +53,7 @@ export const getExpenseSummary = async (req, res) => {
 
 export const createExpense = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('manage_expenses')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   // Expenses recorded mid-shift come out of the till, so link them to the
@@ -72,7 +73,7 @@ export const createExpense = async (req, res) => {
 
 export const updateExpense = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('manage_expenses')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const expense = await Expense.findOne({ _id: req.params.id, shop: req.user.shop._id });
@@ -86,7 +87,7 @@ export const updateExpense = async (req, res) => {
 
 export const deleteExpense = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('manage_expenses')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const expense = await Expense.findOne({ _id: req.params.id, shop: req.user.shop._id });

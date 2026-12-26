@@ -2,6 +2,7 @@ import Joi from 'joi';
 import { VALID_COUNTRY_CODES, VALID_CURRENCY_CODES } from '../constants/presets.js';
 import { METHOD_ICONS, METHOD_KEY_PATTERN } from '../constants/salePaymentMethods.js';
 import { creditSettingsSchema } from './creditValidation.js';
+import { PURCHASE_COST_ALLOCATION_METHODS } from '../constants/shopConfig.js';
 
 // The till's buttons, sent as a complete ordered list (the manager UI edits
 // the whole set at once, so a partial merge would make removal impossible).
@@ -41,8 +42,8 @@ export const updateAiConsentSchema = Joi.object({
 export const updateShopConfigSchema = Joi.object({
   name: Joi.string().trim().min(1).optional(),
   address: Joi.string().allow('').optional(),
-  county: Joi.string().allow('').optional(),
-  subCounty: Joi.string().allow('').optional(),
+  county: Joi.string().trim().allow('').optional(),
+  subCounty: Joi.string().trim().allow('').optional(),
   phone: Joi.string().allow('').optional(),
   email: Joi.string().email({ tlds: { allow: false } }).lowercase().trim().allow('').optional(),
   taxRate: Joi.number().min(0).optional(),
@@ -50,11 +51,13 @@ export const updateShopConfigSchema = Joi.object({
   currency: Joi.string().valid(...VALID_CURRENCY_CODES).optional(),
   receiptThankYouNote: Joi.string().allow('').max(150).optional(),
   motto: Joi.string().allow('').max(200).optional(),
+  accentColor: Joi.string().valid('#0F766E', '#2563EB', '#15803D', '#B7791F', '#7C3AED', '#BE3455').optional(),
   logoUrl: Joi.string().allow('').trim().optional(),
-  shiftManagementEnabled: Joi.boolean().optional(),
-  showStaffCommission: Joi.boolean().optional(),
-  purchasingEnabled: Joi.boolean().optional(),
-  purchaseCostAllocationMethod: Joi.string().valid('quantity', 'value', 'none').optional(),
+  shiftManagementEnabled: Joi.boolean().strict().optional(),
+  showStaffCommission: Joi.boolean().strict().optional(),
+  purchasingEnabled: Joi.boolean().strict().optional(),
+  purchaseCostAllocationMethod: Joi.string().strict().valid(...PURCHASE_COST_ALLOCATION_METHODS).optional(),
+  negativeStockAlertsEnabled: Joi.boolean().strict().optional(),
   barcodeScanningEnabled: Joi.boolean().optional(),
   quotationTemplate: Joi.string().valid('classic', 'modern', 'minimal').optional(),
   paymentMethods: paymentMethodsSchema.optional(),

@@ -156,6 +156,8 @@ const saleSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'MpesaTransaction',
   },
+  paymentIntentId: { type: String, trim: true, index: true },
+  paymentIntentFingerprint: { type: String, trim: true, maxlength: 2048 },
   mpesaReceiptNumber: { type: String, trim: true, uppercase: true },
   mpesaVerificationStatus: { type: String, enum: ['verified', 'unverified'] },
   staff: {

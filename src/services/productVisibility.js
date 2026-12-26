@@ -1,3 +1,5 @@
+import { preserveVariantIdentifiers } from './variantIdentifiers.js';
+
 /**
  * Role-aware shaping of product payloads.
  *
@@ -96,7 +98,7 @@ export const mergeVariantsForStaff = (incoming, storedVariants) => {
   const stored = new Map((storedVariants ?? []).map((v) => [String(v._id), v]));
   const seen = new Set();
 
-  const merged = incoming.map((variant) => {
+  const merged = preserveVariantIdentifiers(incoming, storedVariants).map((variant) => {
     const prior = variant._id ? stored.get(String(variant._id)) : undefined;
     if (!prior) {
       const { _id, commission, ...rest } = variant;

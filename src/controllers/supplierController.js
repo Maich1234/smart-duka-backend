@@ -3,10 +3,11 @@ import Supplier from '../models/Supplier.js';
 import Purchase from '../models/Purchase.js';
 import { parsePagination } from '../utils/pagination.js';
 import { escapeRegex } from '../utils/escapeRegex.js';
+import { permissionDenied } from '../utils/permissionResponses.js';
 
 export const getSuppliers = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('view_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const { search } = req.query;
@@ -30,7 +31,7 @@ export const getSuppliers = async (req, res) => {
 
 export const getSupplierById = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('view_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const supplier = await Supplier.findOne({ _id: req.params.id, shop: req.user.shop._id });
@@ -73,7 +74,7 @@ export const getSupplierById = async (req, res) => {
 
 export const createSupplier = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('create_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const supplier = await Supplier.create({ ...req.body, shop: req.user.shop._id });
@@ -82,7 +83,7 @@ export const createSupplier = async (req, res) => {
 
 export const updateSupplier = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('edit_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const supplier = await Supplier.findOne({ _id: req.params.id, shop: req.user.shop._id });
@@ -97,7 +98,7 @@ export const updateSupplier = async (req, res) => {
 // record is kept (hidden from the picker) rather than removed.
 export const deleteSupplier = async (req, res) => {
   if (req.user.role !== 'owner' && !req.user.permissions?.includes('delete_purchases')) {
-    return res.status(403).json({ success: false, message: 'Permission denied' });
+    return permissionDenied(res);
   }
 
   const supplier = await Supplier.findOne({ _id: req.params.id, shop: req.user.shop._id });

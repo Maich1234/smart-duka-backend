@@ -1,4 +1,6 @@
 import Product from '../models/Product.js';
+import { round2, roundLineTotal } from '../utils/moneyRounding.js';
+import { productTracksInventory } from '../utils/trackInventory.js';
 
 export class SaleLineError extends Error {
   constructor(message, status = 400) {
@@ -36,7 +38,7 @@ const bundleUnitCost = (components) => {
     if (cost === null) return null;
     total += cost * quantity;
   }
-  return Math.round(total * 100) / 100;
+  return round2(total);
 };
 
 /**
@@ -47,9 +49,13 @@ const bundleUnitCost = (components) => {
  * commits (see notifyOwnersNegativeStock in saleController.js).
  */
 const checkAndDeductStock = (product, amount, negativeStockAlerts, stockMovements) => {
-  if (!product.trackInventory) return;
-  const resultingQuantity = product.quantity - amount;
-  if (resultingQuantity < 0) {
+  if (!productTracksInventory(product)) return;
+  const previousQuantity = Number(product.quantity) || 0;
+  const resultingQuantity = previousQuantity - amount;
+  // Alert only on the transition into negative stock. While an item is already
+  // negative, repeated sales do not re-alert; restoring it to >= 0 re-arms the
+  // crossing for the next oversell.
+  if (previousQuantity >= 0 && resultingQuantity < 0) {
     negativeStockAlerts.push({ productName: product.name, resultingQuantity });
   }
   product.quantity = resultingQuantity;
@@ -78,8 +84,11 @@ const applyPromotions = (promotions, quantity, unitPrice) => {
     }
   }
 
-  const subtotal = payableQty * unitPrice;
-  return { subtotal, discountAmount: quantity * unitPrice - subtotal, appliedPromotionLabel };
+  // PD-05 approved contract: round each line's payable total and its gross
+  // total to cents; discount is the difference of those rounded values.
+  const gross = roundLineTotal(quantity, unitPrice);
+  const subtotal = roundLineTotal(payableQty, unitPrice);
+  return { subtotal, discountAmount: round2(gross - subtotal), appliedPromotionLabel };
 };
 
 /**
@@ -117,7 +126,7 @@ const commissionFor = (config, { revenue, quantity }) => {
   const floor = config.basePrice * quantity;
   const excess = Math.max(0, revenue - floor);
   const sharePercent = config.employeeSharePercent ?? 100;
-  return Math.round(excess * (sharePercent / 100) * 100) / 100;
+  return round2(excess * (sharePercent / 100));
 };
 
 /**
@@ -252,7 +261,7 @@ export const resolveSaleLine = async (product, requestedItem, { shop, session, p
         checkAndDeductStock(component, bundleItem.quantity * quantity, negativeStockAlerts, stockMovements);
         components.push({ doc: component, quantity: bundleItem.quantity });
       }
-      const subtotal = unitPrice * quantity;
+      const subtotal = roundLineTotal(quantity, unitPrice);
       return {
         unitPrice,
         unitCost: bundleUnitCost(components),
@@ -275,8 +284,9 @@ export const resolveSaleLine = async (product, requestedItem, { shop, session, p
         throw new SaleLineError(`Variant not found for ${product.name}`);
       }
       // Same "never block, just alert" treatment as checkAndDeductStock above.
-      const resultingVariantQuantity = variant.quantity - quantity;
-      if (resultingVariantQuantity < 0) {
+      const previousVariantQuantity = Number(variant.quantity) || 0;
+      const resultingVariantQuantity = previousVariantQuantity - quantity;
+      if (previousVariantQuantity >= 0 && resultingVariantQuantity < 0) {
         negativeStockAlerts.push({
           productName: `${product.name} (${variant.name})`,
           resultingQuantity: resultingVariantQuantity,
@@ -286,7 +296,7 @@ export const resolveSaleLine = async (product, requestedItem, { shop, session, p
       stockMovements?.push({ product: product._id, variant: variant._id, quantity });
       productCache.set(product._id.toString(), product);
 
-      const subtotal = variant.sellingPrice * quantity;
+      const subtotal = roundLineTotal(quantity, variant.sellingPrice);
       return {
         unitPrice: variant.sellingPrice,
         // Variants carry their own costPrice — the parent product's is not a

@@ -69,6 +69,18 @@ test('activateSeatPayment: activates the pending staff and snapshots staffCount,
   assert.deepEqual(updateArgs.update, { $set: { staffCount: 5 } });
 });
 
+test('activateSeatPayment: increments accessVersion exactly once when reactivating', async () => {
+  const staff = { isActive: false, accessVersion: 3, saves: 0, save: async function () { this.saves += 1; } };
+  mock.method(User, 'findById', async () => staff);
+  mock.method(Subscription, 'updateOne', async () => {});
+
+  await activateSeatPayment({ pendingStaff: 'staff-1', subscription: 'sub-1', staffCount: 5 });
+
+  assert.equal(staff.isActive, true);
+  assert.equal(staff.accessVersion, 4);
+  assert.equal(staff.saves, 1);
+});
+
 test('activateSeatPayment: no-ops when there is no pendingStaff', async () => {
   const findById = mock.method(User, 'findById', async () => { throw new Error('must not be called'); });
   await assert.doesNotReject(activateSeatPayment({ pendingStaff: null }));
